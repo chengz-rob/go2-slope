@@ -192,10 +192,12 @@ def main():
                         "and the teleop plumbing without a trained model.")
     p.add_argument("--realtime", type=float, default=1.0,
                    help="Playback speed multiplier.")
+    p.add_argument("--terrain-obs", action="store_true", help="v3 模型：观测含地面法向")
     args = p.parse_args()
 
     env = Go2Env(
         xml_path=args.xml,
+        terrain_obs=args.terrain_obs,
         randomize_dynamics=False,
         push_enabled=False,
         max_episode_steps=10 ** 9,      # never truncate; you are driving

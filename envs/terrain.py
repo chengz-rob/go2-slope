@@ -56,6 +56,12 @@ class Terrain:
         ]
         model.geom_quat[self.ramp_id] = [np.cos(-angle / 2), 0.0, np.sin(-angle / 2), 0.0]
         self._cache(model)
+        
+    def normal_at(self, x, y):
+        """世界坐标 (x, y) 处地面的单位法向量（世界坐标）。平地为 (0, 0, 1)。"""
+        if self.ramp_id >= 0 and self.height(x, y) > 0.0:
+            return self.normal.copy()          # 在斜坡上：用斜坡的法向
+        return np.array([0.0, 0.0, 1.0])       # 在平地上
 
     def height(self, x, y):
         """Ground height (m) at world position (x, y)."""

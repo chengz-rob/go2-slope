@@ -139,6 +139,7 @@ class Go2Env(gym.Env):
         spawn_y_range=(0.0, 0.0),
         slope_range_deg=None,        # 斜坡项目 v2：每回合随机坡度（度），None = 用 XML 里的坡度
         friction_range=(0.4, 1.4),   # 斜坡项目 v2：摩擦随机化范围（原来写死在代码里）
+        terrain_obs=False,           # 斜坡项目 v3：观测末尾加入机身坐标系下的地面法向（特权信息）
 
         render_mode=None,
         render_size=(640, 480),
@@ -162,6 +163,7 @@ class Go2Env(gym.Env):
         #Raandom friction and slope
         self.slope_range = None if slope_range_deg is None else tuple(np.radians(slope_range_deg))
         self.friction_range = tuple(friction_range)
+        self.terrain_obs = bool(terrain_obs)
 
         self.max_pitch_roll = float(max_pitch_roll)
         self.reset_noise_scale = float(reset_noise_scale)
@@ -280,7 +282,7 @@ class Go2Env(gym.Env):
         self.action_space = spaces.Box(
             low=-1.0, high=1.0, shape=(self.n_joints,), dtype=np.float32
         )
-        self.obs_dim = 3 + 3 + 3 + self.n_joints * 3 + 3 + 2
+        self.obs_dim = 3 + 3 + 3 + self.n_joints * 3 + 3 + 2 + (3 if self.terrain_obs else 0)
         self.observation_space = spaces.Box(
             low=-np.inf, high=np.inf, shape=(self.obs_dim,), dtype=np.float32
         )
@@ -477,6 +479,11 @@ class Go2Env(gym.Env):
     def _projected_gravity(self):
         return self._proj_gravity
 
+    def _terrain_normal_b(self):
+        """脚下地面的法向量，表示在机身坐标系下（v3 特权信息）。"""
+        n_w = self.terrain.normal_at(self.data.qpos[0], self.data.qpos[1])
+        return self.quat_rotate_inverse(self.data.qpos[3:7], n_w)
+
     # ------------------------------------------------------------------ #
     #  Contacts (B10)                                                     #
     # ------------------------------------------------------------------ #
@@ -559,6 +566,9 @@ class Go2Env(gym.Env):
             self.command.vec * self.OBS_SCALE_CMD,
             [np.sin(phase_rad), np.cos(phase_rad)],
         ])
+        
+        if self.terrain_obs:   # v3：观测末尾拼上地面法向（3 维）
+            obs = np.concatenate([obs, self._terrain_normal_b()])
 
         if self.obs_noise_scale > 0.0:
             obs = obs + self.np_random.normal(0.0, self.obs_noise_scale, obs.shape)

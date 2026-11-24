@@ -15,6 +15,7 @@ environment:
   spawn_y_range: [-1.0, 1.0]
   slope_range_deg: [0.0, 20.0]   # v2：每回合坡度在 0°–20° 之间均匀随机
   friction_range: [0.5, 1.4]     # v2：下限 0.4 → 0.5，脚的摩擦最低 0.8×0.5 = 0.40 > tan20° ≈ 0.36
+  terrain_obs: true              # v3：观测加入地面法向（特权信息），50 → 53 维
   
 
   # 2 ms physics step x 10 = 50 Hz control. v1 ran at 25 Hz (decimation 20),
