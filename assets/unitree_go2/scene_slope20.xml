@@ -1,0 +1,31 @@
+<mujoco model="go2 slope scene">
+  <include file="go2.xml"/>
+
+  <visual>
+    <headlight diffuse="0.6 0.6 0.6" ambient="0.3 0.3 0.3" specular="0 0 0"/>
+    <rgba haze="0.15 0.25 0.35 1"/>
+    <global azimuth="-130" elevation="-20"/>
+  </visual>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.3 0.5 0.7" rgb2="0 0 0" width="512" height="3072"/>
+    <texture type="2d" name="groundplane" builtin="checker" mark="edge" rgb1="0.2 0.3 0.4" rgb2="0.1 0.2 0.3"
+      markrgb="0.8 0.8 0.8" width="300" height="300"/>
+    <material name="groundplane" texture="groundplane" texuniform="true" texrepeat="5 5" reflectance="0.2"/>
+    <texture type="cube" name="rampgrid" builtin="checker" mark="edge"
+         rgb1="0.60 0.48 0.36" rgb2="0.50 0.40 0.30" markrgb="0.9 0.9 0.9"
+         width="300" height="300"/>
+    <material name="ramp" texture="rampgrid" texuniform="true" reflectance="0.1"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0 0 1.5" dir="0 0 -1" directional="true"/>
+    <geom name="floor" size="0 0 0.05" type="plane" material="groundplane"/>
+
+    <!-- Ramp: 10 deg uphill; the top face starts exactly at x = 2 m, z = 0
+         size = half-length 15 m, half-width 25 m, half-thickness 0.05 m
+         quat = -10 deg about the y axis (go2.xml's compiler uses radians, hence a quaternion) -->
+    <geom name="ramp" type="box" size="15 25 0.05"
+          pos="16.1124 0 5.0834" quat="0.984808 0 -0.173648 0" material="ramp"/>
+  </worldbody>
+</mujoco>

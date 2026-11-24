@@ -137,6 +137,8 @@ class Go2Env(gym.Env):
         # Slope project: spawn position ranges (world frame, m)
         spawn_x_range=(0.0, 0.0),
         spawn_y_range=(0.0, 0.0),
+        slope_range_deg=None,        # 斜坡项目 v2：每回合随机坡度（度），None = 用 XML 里的坡度
+        friction_range=(0.4, 1.4),   # 斜坡项目 v2：摩擦随机化范围（原来写死在代码里）
 
         render_mode=None,
         render_size=(640, 480),
@@ -157,6 +159,9 @@ class Go2Env(gym.Env):
         #2
         self.spawn_x_range = tuple(spawn_x_range)
         self.spawn_y_range = tuple(spawn_y_range)
+        #Raandom friction and slope
+        self.slope_range = None if slope_range_deg is None else tuple(np.radians(slope_range_deg))
+        self.friction_range = tuple(friction_range)
 
         self.max_pitch_roll = float(max_pitch_roll)
         self.reset_noise_scale = float(reset_noise_scale)
@@ -611,7 +616,7 @@ class Go2Env(gym.Env):
 
         # Ground and foot friction. Sampled from the model defaults each reset
         # so the randomisation cannot compound across episodes.
-        friction_scale = self.np_random.uniform(0.4, 1.4)
+        friction_scale = self.np_random.uniform(*self.friction_range)
         for gid in list(self.foot_geom_ids) + [self.floor_geom_id]:
             self.model.geom_friction[gid] = (
                 self.default_geom_friction[gid] * friction_scale
@@ -667,9 +672,19 @@ class Go2Env(gym.Env):
         n = self.reset_noise_scale
         self.data.qpos[7:] += self.np_random.uniform(-n, n, size=self.n_joints)
         self.data.qpos[2] += self.np_random.uniform(-0.02, 0.05)
-        yaw = self.np_random.uniform(-np.pi, np.pi)
+
+        if options is not None and "yaw" in options:   # 评估用：指定初始朝向
+            yaw = float(options["yaw"])
+        else:
+            yaw = self.np_random.uniform(-np.pi, np.pi)
+
         roll_pitch = self.np_random.uniform(-0.05, 0.05, size=2)
         self.data.qpos[3:7] = self._euler_to_quat(roll_pitch[0], roll_pitch[1], yaw)
+                # ---- 斜坡项目 v2：设置本回合的坡度（必须在计算出生高度之前）----
+        if options is not None and "slope_deg" in options:      # 评估用：指定坡度
+            self.terrain.set_slope(self.model, np.radians(float(options["slope_deg"])))
+        elif self.slope_range is not None:                       # 训练用：每回合随机坡度
+            self.terrain.set_slope(self.model, self.np_random.uniform(*self.slope_range))
         # ---- Slope project: random spawn position, placed on the ground ----
         x = self.np_random.uniform(*self.spawn_x_range)
         y = self.np_random.uniform(*self.spawn_y_range)

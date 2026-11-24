@@ -27,15 +27,35 @@ class Terrain:
             return
 
         self.ground_geom_ids.add(int(self.ramp_id))
-        self.half = model.geom_size[self.ramp_id].copy()        # (half-length, half-width, half-thickness)
-        self.center = model.geom_pos[self.ramp_id].copy()       # ramp box center (world frame)
-        self.tilt_quat = model.geom_quat[self.ramp_id].copy()   # ramp rotation (quaternion, wxyz)
+        self._cache(model)
+        # 记住交界线位置（坡面起始边的 x），改坡度时保持不变
+        start = self.center + self.R @ np.array([-self.half[0], 0.0, self.half[2]])
+        self.x0 = float(start[0])
+        
+    def _cache(self, model):
+        """从模型读取斜坡参数并缓存，供高度查询使用。"""
+        self.half = model.geom_size[self.ramp_id].copy()        # (半长, 半宽, 半厚)
+        self.center = model.geom_pos[self.ramp_id].copy()       # 斜坡 box 的中心（世界坐标）
+        self.tilt_quat = model.geom_quat[self.ramp_id].copy()   # 斜坡的旋转（四元数 wxyz）
         R = np.zeros(9)
         mujoco.mju_quat2Mat(R, self.tilt_quat)
-        self.R = R.reshape(3, 3)                                # box local frame -> world frame
-        self.normal = self.R[:, 2]                              # ramp surface normal (world frame)
-        self.top_point = self.center + self.normal * self.half[2]  # a point on the ramp surface
+        self.R = R.reshape(3, 3)                                # box 局部坐标 → 世界坐标
+        self.normal = self.R[:, 2]                              # 坡面法向（世界坐标）
+        self.top_point = self.center + self.normal * self.half[2]
         self.slope_angle = float(np.arccos(np.clip(self.normal[2], -1.0, 1.0)))
+
+    def set_slope(self, model, angle):
+        """把斜坡改成 angle（弧度），交界线位置和斜坡尺寸不变。"""
+        if self.ramp_id < 0:
+            return
+        L, h = self.half[0], self.half[2]
+        model.geom_pos[self.ramp_id] = [
+            self.x0 + L * np.cos(angle) + h * np.sin(angle),
+            self.center[1],
+            L * np.sin(angle) - h * np.cos(angle),
+        ]
+        model.geom_quat[self.ramp_id] = [np.cos(-angle / 2), 0.0, np.sin(-angle / 2), 0.0]
+        self._cache(model)
 
     def height(self, x, y):
         """Ground height (m) at world position (x, y)."""
