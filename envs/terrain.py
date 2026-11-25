@@ -75,21 +75,6 @@ class Terrain:
         if abs(local[0]) <= self.half[0] and abs(local[1]) <= self.half[1]:
             return max(0.0, float(z))
         return 0.0
-        
-    def distance(self, p):
-        """点 p 到地面的垂直距离（沿地面法向），p 是世界坐标，形状 (3,) 或 (N, 3)。
-
-        地面 = 平地 z = 0 和斜坡顶面的并集，取到两个平面距离中较小的那个：
-        在平地上方就是 z；在斜坡上方，到坡面的距离总是更小；在交界线附近也成立。
-        """
-        p = np.asarray(p, dtype=float)
-        d_flat = p[..., 2]
-        if self.ramp_id < 0:
-            return d_flat.copy() if p.ndim > 1 else float(d_flat)
-        top = self.center + self.normal * self.half[2]       # 斜坡顶面上的一个点
-        d_ramp = (p - top) @ self.normal
-        d = np.minimum(d_flat, d_ramp)
-        return d if p.ndim > 1 else float(d)
 
     def heights(self, xy):
         """Batch query: xy has shape (N, 2), returns shape (N,). Used for the four feet."""

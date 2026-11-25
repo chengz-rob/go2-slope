@@ -102,8 +102,6 @@ class RewardState:
     # environment computes it from the ACTIVE gait command, which is what makes
     # feet_air_time consistent with the gait the policy was asked for.
     target_swing_time: float = 0.25
-    # 斜坡项目 v3b：机身沿地面法向的速度。None = 沿用原来的机身 z 速度（v1–v3 和测试不受影响）
-    lin_vel_normal: object = None
 
 
 # --------------------------------------------------------------------------- #
@@ -230,13 +228,7 @@ def feet_clearance(s):
 
 
 def lin_vel_z(s):
-    """Cost on vertical bouncing of the trunk.
-
-    斜坡项目 v3b：给了 lin_vel_normal 时，惩罚沿地面法向的速度（离开或靠近坡面），
-    否则沿用原来的机身 z 速度。
-    """
-    if s.lin_vel_normal is not None:
-        return s.lin_vel_normal ** 2
+    """Cost on vertical bouncing of the trunk."""
     xp = _backend(s.lin_vel_b)
     return xp.square(s.lin_vel_b[2])
 
