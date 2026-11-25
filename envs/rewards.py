@@ -102,6 +102,8 @@ class RewardState:
     # environment computes it from the ACTIVE gait command, which is what makes
     # feet_air_time consistent with the gait the policy was asked for.
     target_swing_time: float = 0.25
+    # 斜坡项目 v3b：机身沿地面法向的速度。None = 沿用原来的机身 z 速度（v1–v3 和测试不受影响）
+    lin_vel_normal: object = None
 
 
 # --------------------------------------------------------------------------- #
@@ -228,7 +230,13 @@ def feet_clearance(s):
 
 
 def lin_vel_z(s):
-    """Cost on vertical bouncing of the trunk."""
+    """Cost on vertical bouncing of the trunk.
+
+    斜坡项目 v3b：给了 lin_vel_normal 时，惩罚沿地面法向的速度（离开或靠近坡面），
+    否则沿用原来的机身 z 速度。
+    """
+    if s.lin_vel_normal is not None:
+        return s.lin_vel_normal ** 2
     xp = _backend(s.lin_vel_b)
     return xp.square(s.lin_vel_b[2])
 
@@ -325,17 +333,6 @@ def stand_still(s):
     standing = xp.where(xp.linalg.norm(s.cmd) < 0.1, 1.0, 0.0)
     return xp.sum(xp.abs(s.joint_pos - s.default_joint_pos)) * standing
 
-def stand_drift(s):
-    """站立指令下机身的漂移：平面速度和偏航角速度的绝对值之和（v4 新增）。
-
-    stand_still 只惩罚关节偏离默认姿态，不管机身在不在动；而速度跟踪是指数核，
-    对站立时几厘米每秒的慢速漂移几乎不扣分。这一项用绝对值（不用平方），
-    因为速度很小时平方接近 0，约束不住。
-    """
-    xp = _backend(s.lin_vel_b)
-    standing = xp.where(xp.linalg.norm(s.cmd) < 0.1, 1.0, 0.0)
-    return (xp.abs(s.lin_vel_b[0]) + xp.abs(s.lin_vel_b[1]) + xp.abs(s.ang_vel_b[2])) * standing
-
 
 def alive(s):
     """Constant survival bonus.
@@ -369,7 +366,6 @@ REWARD_TERMS = {
     "collision": collision,
     "feet_slip": feet_slip,
     "stand_still": stand_still,
-    "stand_drift": stand_drift,
     "alive": alive,
 }
 
@@ -394,7 +390,6 @@ DEFAULT_WEIGHTS = {
     "collision": -1.0,
     "feet_slip": -0.05,
     "stand_still": -0.5,
-    "stand_drift": 0.0,      # v4 新增；默认关闭，v1–v3 的行为不受影响
 }
 
 

@@ -140,6 +140,7 @@ class Go2Env(gym.Env):
         slope_range_deg=None,        # 斜坡项目 v2：每回合随机坡度（度），None = 用 XML 里的坡度
         friction_range=(0.4, 1.4),   # 斜坡项目 v2：摩擦随机化范围（原来写死在代码里）
         terrain_obs=False,           # 斜坡项目 v3：观测末尾加入机身坐标系下的地面法向（特权信息）
+        terrain_frame_rewards=False, # 斜坡项目 v3b：机身高度、抬脚高度、竖直速度都沿地面法向量
 
         render_mode=None,
         render_size=(640, 480),
@@ -164,6 +165,7 @@ class Go2Env(gym.Env):
         self.slope_range = None if slope_range_deg is None else tuple(np.radians(slope_range_deg))
         self.friction_range = tuple(friction_range)
         self.terrain_obs = bool(terrain_obs)
+        self.terrain_frame_rewards = bool(terrain_frame_rewards)
 
         self.max_pitch_roll = float(max_pitch_roll)
         self.reset_noise_scale = float(reset_noise_scale)
@@ -527,14 +529,30 @@ class Go2Env(gym.Env):
         return contacts, undesired, trunk
     #5
     def _feet_height(self):
-        """Height of each foot above the ground beneath it (slope project: ground height subtracted)."""
+        """Height of each foot above the ground beneath it (slope project: ground height subtracted).
+
+        v3b（terrain_frame_rewards）：改为沿地面法向的垂直距离。
+        """
         p = self.data.geom_xpos[self.foot_geom_ids]
+        if self.terrain_frame_rewards:
+            return self.terrain.distance(p)
         return p[:, 2] - self.terrain.heights(p[:, :2])
 
     def _base_height(self):
-        """Height of the base above the ground beneath it (slope project)."""
+        """Height of the base above the ground beneath it (slope project).
+
+        v3b（terrain_frame_rewards）：改为沿地面法向的垂直距离。
+        奖励 base_height、摔倒判定、info["base_height"] 都用这个函数，所以三者一致。
+        """
+        if self.terrain_frame_rewards:
+            return float(self.terrain.distance(self.data.qpos[:3]))
         x, y, z = self.data.qpos[0], self.data.qpos[1], self.data.qpos[2]
         return float(z - self.terrain.height(x, y))
+
+    def _lin_vel_normal(self):
+        """v3b：机身沿地面法向的速度（世界坐标线速度 · 地面法向），即离开/靠近地面的速度。"""
+        n_w = self.terrain.normal_at(self.data.qpos[0], self.data.qpos[1])
+        return float(self.data.qvel[0:3] @ n_w)
 
     def _feet_velocity_xy(self):
         """Horizontal velocity of each foot geom, world frame. Shape (4, 2)."""
@@ -610,6 +628,8 @@ class Go2Env(gym.Env):
             lin_vel_sigma=self.lin_vel_sigma,
             ang_vel_sigma=self.ang_vel_sigma,
             target_swing_time=self._target_swing_time(),
+            # v3b：lin_vel_z 奖励改为惩罚沿地面法向的速度；None = 沿用机身 z 速度（v1–v3）
+            lin_vel_normal=self._lin_vel_normal() if self.terrain_frame_rewards else None,
         )
 
     # ------------------------------------------------------------------ #
