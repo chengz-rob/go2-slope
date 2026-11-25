@@ -53,10 +53,17 @@ FREQ_STEP = 0.1
 HEIGHT_STEP = 0.01
 
 
+def base_heading(env):
+    """机身 x 轴在水平面上的朝向（弧度），逆时针为正。"""
+    R = np.zeros(9)
+    mujoco.mju_quat2Mat(R, env.data.qpos[3:7])
+    return float(np.arctan2(R[3], R[0]))
+
+
 class Teleop:
     """Mutable command state driven by the viewer's key callback."""
 
-    def __init__(self, env):
+    def __init__(self, env, heading_hold=False, kp=2.0, wz_max=1.0):
         self.env = env
         self.vx = 0.0
         self.vy = 0.0
@@ -65,6 +72,11 @@ class Teleop:
         self.freq = 2.0
         self.height = 0.30
         self.reset_requested = False
+        # 朝向闭环
+        self.heading_hold = heading_hold
+        self.kp = kp
+        self.wz_max = wz_max
+        self.target_heading = None   # 目标朝向；None 表示下一步记录当前朝向
 
     def apply(self):
         self.env.set_command(
@@ -80,6 +92,22 @@ class Teleop:
 
     def _is_stopped(self):
         return abs(self.vx) < 0.05 and abs(self.vy) < 0.05 and abs(self.yaw) < 0.05
+
+    def hold_heading(self):
+        """朝向闭环：不转向、不站立时，用朝向误差算转向指令。返回 True 表示改了指令。"""
+        if not self.heading_hold:
+            return False
+        h = base_heading(self.env)
+        if self._is_stopped() or abs(self.yaw) >= 0.05:
+            # 站立或正在手动转向：不干预，只把目标朝向更新为当前朝向
+            self.target_heading = h
+            return False
+        if self.target_heading is None:
+            self.target_heading = h
+        err = self.target_heading - h
+        err = float(np.arctan2(np.sin(err), np.cos(err)))   # 包到 [-π, π]
+        self.env.command.ang_vel_yaw = float(np.clip(self.kp * err, -self.wz_max, self.wz_max))
+        return True
 
     def describe(self):
         return (
@@ -192,6 +220,10 @@ def main():
                         "and the teleop plumbing without a trained model.")
     p.add_argument("--realtime", type=float, default=1.0,
                    help="Playback speed multiplier.")
+    p.add_argument("--heading-hold", action="store_true",
+                   help="朝向闭环：不转向时自动保持朝向")
+    p.add_argument("--heading-kp", type=float, default=2.0)
+    p.add_argument("--heading-max", type=float, default=1.0)
     p.add_argument("--terrain-obs", action="store_true", help="v3 模型：观测含地面法向")
     args = p.parse_args()
 
@@ -216,7 +248,9 @@ def main():
             vecnorm = guess if os.path.exists(guess) else None
         predict = load_policy(args.model, vecnorm)
 
-    teleop = Teleop(env)
+    teleop = Teleop(env, args.heading_hold, args.heading_kp, args.heading_max)
+    if args.heading_hold:
+        print("朝向闭环：开启（kp=%.1f，|wz| ≤ %.1f）" % (args.heading_kp, args.heading_max))
     obs, _ = env.reset(seed=0)
     teleop.apply()
 
@@ -238,7 +272,11 @@ def main():
             if teleop.reset_requested:
                 obs, _ = env.reset()
                 teleop.apply()
+                teleop.target_heading = None
                 teleop.reset_requested = False
+
+            if teleop.hold_heading():
+                obs = env._get_obs()   # 让观测里的转向指令立即生效
 
             action = predict(obs)
             obs, _, terminated, _, _ = env.step(action)
@@ -246,6 +284,7 @@ def main():
                 print("\nfell over - resetting")
                 obs, _ = env.reset()
                 teleop.apply()
+                teleop.target_heading = None
 
             viewer.sync()
             elapsed = time.perf_counter() - tic

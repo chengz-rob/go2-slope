@@ -1,17 +1,21 @@
 """斜坡项目的定量评估。
 
-在固定条件下（地形 × 朝向 × 指令）测量：速度跟踪、摔倒率、航向漂移。
+在固定条件下（地形 × 朝向 × 指令）测量：速度跟踪、摔倒率、航向漂移、俯仰角、位移。
 每个条件用多个随机种子重复，结果打印成表格并保存为 CSV，方便不同模型对比。
 
 用法：
-  # 评估一个模型
-  python scripts/eval_slope.py --model models/slope_v1_final.zip \
-      --vec-normalize models/slope_v1_vecnormalize.pkl --tag slope_v1
+  # 评估一个模型（自动识别 50 维 / 53 维观测）
+  python scripts/eval_slope.py --model models/slope_v3_final.zip \
+      --vec-normalize models/slope_v3_vecnormalize.pkl \
+      --xml assets/unitree_go2/scene_slope20.xml --tag slope_v3_20
 
-  # 对比多个模型的 CSV
-  python scripts/eval_slope.py --compare experiments/eval_baseline.csv experiments/eval_slope_v1.csv
+  # 开启朝向闭环（部署端的朝向保持，不需要重新训练）
+  python scripts/eval_slope.py ... --heading-hold --tag slope_v3_20_hold
 
-依赖 go2_env.py 的修改 9：reset 支持 options={"yaw": ...} 指定初始朝向。
+  # 对比多个 CSV（按条件名对齐，旧 CSV 缺少的条件显示"无数据"）
+  python scripts/eval_slope.py --compare experiments/eval_a.csv experiments/eval_b.csv
+
+依赖 go2_env.py：reset 支持 options={"yaw": ...}；terrain_obs 参数（v3）。
 """
 import argparse
 import csv
@@ -42,36 +46,56 @@ CONDITIONS = [
     ("slope_turn",     SLOPE_X, 0.0,       (0.0, 0.0, 0.8)),  # 斜坡上原地转
     ("cross_up",       0.0,     0.0,       (0.5, 0.0, 0.0)),  # 从平地走上斜坡（约第 4 秒过交界线）
     ("cross_down",     4.0,     np.pi,     (0.5, 0.0, 0.0)),  # 从斜坡走回平地
+    ("flat_stand",     FLAT_X,  0.0,       (0.0, 0.0, 0.0)),  # 平地原地站立（看会不会自己挪动）
+    ("slope_stand",    SLOPE_X, 0.0,       (0.0, 0.0, 0.0)),  # 斜坡上原地站立，正对上坡
 ]
 
 FIELDS = ["condition", "seed", "fell", "cmd_vx", "cmd_vy", "cmd_wz",
           "vx", "vy", "wz", "rmse_vx", "rmse_vy", "rmse_wz",
-          "heading_drift_deg", "base_height", "pitch_deg"]
+          "heading_drift_deg", "base_height", "pitch_deg", "disp_fwd", "disp_left"]
+
+NAN_KEYS = ["vx", "vy", "wz", "rmse_vx", "rmse_vy", "rmse_wz",
+            "heading_drift_deg", "base_height", "pitch_deg", "disp_fwd", "disp_left"]
+
+
+def _rotmat(env):
+    R = np.zeros(9)
+    mujoco.mju_quat2Mat(R, env.data.qpos[3:7])
+    return R
 
 
 def heading(env):
-    """机身 x 轴在水平面上的朝向（弧度）。"""
-    R = np.zeros(9)
-    mujoco.mju_quat2Mat(R, env.data.qpos[3:7])
-    R = R.reshape(3, 3)
-    return float(np.arctan2(R[1, 0], R[0, 0]))
+    """机身 x 轴在水平面上的朝向（弧度）。正方向 = 逆时针 = 向左转。"""
+    R = _rotmat(env)
+    return float(np.arctan2(R[3], R[0]))   # R[1,0], R[0,0]
+
 
 def pitch_deg(env):
     """机身俯仰角（度），相对水平面。正值 = 抬头（前高后低）。"""
-    R = np.zeros(9)
-    mujoco.mju_quat2Mat(R, env.data.qpos[3:7])
-    return float(np.degrees(np.arcsin(np.clip(R[6], -1.0, 1.0))))  # R[6] = 机身 x 轴的竖直分量
+    R = _rotmat(env)
+    return float(np.degrees(np.arcsin(np.clip(R[6], -1.0, 1.0))))  # R[2,0]：机身 x 轴的竖直分量
 
-def run_trial(env, predict, x0, yaw0, cmd, steps, settle, seed):
+
+def run_trial(env, predict, x0, yaw0, cmd, steps, settle, seed,
+              heading_hold=False, kp=1.0, wz_max=1.0):
     env.spawn_x_range = (x0, x0)
     env.spawn_y_range = (0.0, 0.0)
     obs, _ = env.reset(seed=seed, options={"yaw": yaw0})
-    env.set_command(lin_vel_x=cmd[0], lin_vel_y=cmd[1], ang_vel_yaw=cmd[2], gait="trot")
+    gait = "stand" if np.linalg.norm(cmd) < 0.1 else "trot"
+    env.set_command(lin_vel_x=cmd[0], lin_vel_y=cmd[1], ang_vel_yaw=cmd[2], gait=gait)
     h0 = heading(env)
+    p0 = env.data.qpos[:2].copy()
+    # 朝向闭环只用于"不转向、不站立"的指令；目标朝向 = 起始朝向
+    hold = heading_hold and cmd[2] == 0.0 and gait != "stand"
 
     vel, heights, pitches = [], [], []
     fell = False
     for i in range(steps):
+        if hold:
+            err = h0 - heading(env)
+            err = float(np.arctan2(np.sin(err), np.cos(err)))        # 包到 [-π, π]
+            env.command.ang_vel_yaw = float(np.clip(kp * err, -wz_max, wz_max))
+            obs = env._get_obs()                                      # 让观测里的指令立即生效
         obs, _, terminated, truncated, info = env.step(predict(obs))
         if i >= settle:  # 前 settle 步是起步过渡，不计入
             vel.append([info["lin_vel_b"][0], info["lin_vel_b"][1], info["ang_vel_b"][2]])
@@ -85,66 +109,81 @@ def run_trial(env, predict, x0, yaw0, cmd, steps, settle, seed):
 
     row = dict(fell=int(fell), cmd_vx=cmd[0], cmd_vy=cmd[1], cmd_wz=cmd[2])
     if not vel:  # 起步阶段就摔了
-        row.update({k: float("nan") for k in
-                    ["vx", "vy", "wz", "rmse_vx", "rmse_vy", "rmse_wz",
-                     "heading_drift_deg", "base_height", "pitch_deg"]})
+        row.update({k: float("nan") for k in NAN_KEYS})
         return row
     v = np.array(vel)
-    c = np.array(cmd)
+    c = np.array(cmd)  # 朝向闭环时实际 wz 指令在变；rmse_wz 仍相对原指令计算
     rmse = np.sqrt(np.mean((v - c) ** 2, axis=0))
-    # 航向漂移只对"不转向"的指令有意义
+    # 航向漂移只对"不转向"的指令有意义；正值 = 向左偏
     if cmd[2] == 0.0:
         d = heading(env) - h0
         drift = float(np.degrees(np.arctan2(np.sin(d), np.cos(d))))
     else:
         drift = float("nan")
+    # 总位移，投影到起始朝向坐标系：前进为正，向左为正
+    dp = env.data.qpos[:2] - p0
+    cs, sn = np.cos(h0), np.sin(h0)
     row.update(vx=v[:, 0].mean(), vy=v[:, 1].mean(), wz=v[:, 2].mean(),
                rmse_vx=rmse[0], rmse_vy=rmse[1], rmse_wz=rmse[2],
-               heading_drift_deg=drift, base_height=float(np.mean(heights)), pitch_deg=float(np.mean(pitches)))
+               heading_drift_deg=drift, base_height=float(np.mean(heights)),
+               pitch_deg=float(np.mean(pitches)),
+               disp_fwd=float(cs * dp[0] + sn * dp[1]),
+               disp_left=float(-sn * dp[0] + cs * dp[1]))
     return row
 
 
 def main_axis(cmd):
-    return int(np.argmax(np.abs(cmd)))  # 0 = vx, 1 = vy, 2 = wz
+    return int(np.argmax(np.abs(cmd)))  # 0 = vx, 1 = vy, 2 = wz；全零时为 vx
+
+
+def _ms(a):
+    """返回 (均值, 标准差)，忽略 nan。"""
+    a = np.asarray(a, dtype=float)
+    a = a[~np.isnan(a)]
+    return (float(a.mean()), float(a.std())) if len(a) else (float("nan"), float("nan"))
+
+
+def _col(rs, key):
+    """取一列数值；旧 CSV 没有这一列时返回 nan。"""
+    return np.array([float(r.get(key) or "nan") for r in rs])
 
 
 def summarize(rows):
-    """按条件汇总：摔倒率，以及主方向实际速度、RMSE、航向漂移的均值和标准差。"""
-    out = []
+    """按条件汇总，返回 {条件名: 统计量}。"""
+    out = {}
     names = ["vx", "vy", "wz"]
-
-    def ms(a):  # 返回 (均值, 标准差)
-        return (float(a.mean()), float(a.std())) if len(a) else (float("nan"), float("nan"))
-
     for name, _, _, cmd in CONDITIONS:
         rs = [r for r in rows if r["condition"] == name]
         if not rs:
             continue
         ax = names[main_axis(cmd)]
-        ok = [r for r in rs if not np.isnan(float(r[ax]))]
-        ach = np.array([float(r[ax]) for r in ok])
-        rmse = np.array([float(r["rmse_" + ax]) for r in ok])
-        drifts = np.array([float(r["heading_drift_deg"]) for r in ok
-                           if not np.isnan(float(r["heading_drift_deg"]))])
-        out.append(dict(
+        ok = [r for r in rs if not np.isnan(float(r[ax] or "nan"))]
+        drifts = _col(ok, "heading_drift_deg")
+        out[name] = dict(
             name=name, ax=ax, cmd=cmd[main_axis(cmd)],
             fall=float(np.mean([float(r["fell"]) for r in rs])),
-            ach=ms(ach), rmse=ms(rmse),
-            drift=ms(drifts),              # 带符号：看整体往哪边偏
-            absdrift=ms(np.abs(drifts)),   # 绝对值：看偏得多厉害，左右不会互相抵消
-            pitch=ms(np.array([float(r.get("pitch_deg", "nan")) for r in ok]))
-        ))
+            ach=_ms(_col(ok, ax)),
+            rmse=_ms(_col(ok, "rmse_" + ax)),
+            drift=_ms(drifts),              # 带符号：看整体往哪边偏（正 = 左）
+            absdrift=_ms(np.abs(drifts)),   # 绝对值：看偏得多厉害
+            pitch=_ms(_col(ok, "pitch_deg")),
+            left=_ms(_col(ok, "disp_left")),  # 向左的位移（米），正 = 左
+        )
     return out
 
 
 def print_summary(title, summary):
     print("\n" + title)
-    print("%-15s %-4s %5s %5s %16s %16s %16s %10s" %
-          ("condition", "axis", "cmd", "fall", "actual", "rmse", "|drift|(deg)", "pitch(deg)"))
-    for s in summary:
-        print("%-15s %-4s %5.2f %4.0f%% %8.3f±%-7.3f %8.3f±%-7.3f %8.1f±%-7.1f %10.1f" % (
-            s["name"], s["ax"], s["cmd"], s["fall"] * 100,
-            *s["ach"], *s["rmse"], *s["absdrift"], s["pitch"][0]))
+    print("%-15s %-4s %5s %5s %15s %7s %8s %8s %8s %8s" %
+          ("condition", "axis", "cmd", "fall", "actual", "rmse",
+           "drift", "|drift|", "pitch", "left(m)"))
+    for name, _, _, _ in CONDITIONS:
+        s = summary.get(name)
+        if s is None:
+            continue
+        print("%-15s %-4s %5.2f %4.0f%% %7.3f±%-6.3f %7.3f %+8.1f %8.1f %+8.1f %+8.2f" % (
+            s["name"], s["ax"], s["cmd"], s["fall"] * 100, *s["ach"], s["rmse"][0],
+            s["drift"][0], s["absdrift"][0], s["pitch"][0], s["left"][0]))
 
 
 def compare(paths):
@@ -152,17 +191,23 @@ def compare(paths):
     for p in paths:
         with open(p) as f:
             tables.append((os.path.basename(p), summarize(list(csv.DictReader(f)))))
-    print("\n实际速度±标准差 / RMSE / 摔倒率 / |航向漂移|（绝对值平均）")
+    print("\n实际速度±标准差 / RMSE / 摔倒率 / 航向漂移（带符号，度，正=左）/ 左移（米）")
     header = "%-15s %5s" % ("condition", "cmd")
     for tag, _ in tables:
-        header += " | %-33s" % tag[:33]
+        header += " | %-40s" % tag[:40]
     print(header)
-    for i, s0 in enumerate(tables[0][1]):
-        line = "%-15s %5.2f" % (s0["name"], s0["cmd"])
-        for _, summ in tables:
-            s = summ[i]
-            line += " | %5.2f±%4.2f / %5.3f / %3.0f%% / %5.1f" % (
-                s["ach"][0], s["ach"][1], s["rmse"][0], s["fall"] * 100, s["absdrift"][0])
+    for name, _, _, cmd in CONDITIONS:
+        if not any(name in t for _, t in tables):
+            continue
+        line = "%-15s %5.2f" % (name, cmd[main_axis(cmd)])
+        for _, t in tables:
+            s = t.get(name)
+            if s is None:
+                line += " | %-40s" % "(no data)"
+            else:
+                line += " | %5.2f±%4.2f / %5.3f / %3.0f%% / %+6.1f / %+5.2f" % (
+                    s["ach"][0], s["ach"][1], s["rmse"][0], s["fall"] * 100,
+                    s["drift"][0], s["left"][0])
         print(line)
 
 
@@ -176,6 +221,10 @@ def main():
     p.add_argument("--steps", type=int, default=400)    # 400 步 = 8 秒
     p.add_argument("--settle", type=int, default=50)    # 前 1 秒不计入
     p.add_argument("--outdir", default="experiments")
+    p.add_argument("--heading-hold", action="store_true",
+                   help="不转向的指令使用朝向闭环：wz = kp × 朝向误差（限幅）")
+    p.add_argument("--heading-kp", type=float, default=1.0)
+    p.add_argument("--heading-max", type=float, default=1.0)
     p.add_argument("--compare", nargs="+")
     args = p.parse_args()
 
@@ -191,6 +240,9 @@ def main():
     from stable_baselines3 import PPO
     obs_dim = PPO.load(args.model, device="cpu").observation_space.shape[0]
     print("模型观测维度：%d（%s地面法向）" % (obs_dim, "含" if obs_dim == 53 else "不含"))
+    if args.heading_hold:
+        print("朝向闭环：开启（kp=%.2f，|wz| ≤ %.2f）" % (args.heading_kp, args.heading_max))
+
     env = Go2Env(xml_path=args.xml, randomize_dynamics=False, push_enabled=False,
                  terrain_obs=(obs_dim == 53),
                  command_resample_interval_s=0.0,   # 指令由评估脚本控制，不自动重采样
@@ -199,7 +251,8 @@ def main():
     rows = []
     for name, x0, yaw0, cmd in CONDITIONS:
         for seed in range(args.seeds):
-            r = run_trial(env, predict, x0, yaw0, cmd, args.steps, args.settle, seed)
+            r = run_trial(env, predict, x0, yaw0, cmd, args.steps, args.settle, seed,
+                          args.heading_hold, args.heading_kp, args.heading_max)
             r.update(condition=name, seed=seed)
             rows.append(r)
         print("  done: %s" % name)

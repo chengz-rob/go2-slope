@@ -325,6 +325,17 @@ def stand_still(s):
     standing = xp.where(xp.linalg.norm(s.cmd) < 0.1, 1.0, 0.0)
     return xp.sum(xp.abs(s.joint_pos - s.default_joint_pos)) * standing
 
+def stand_drift(s):
+    """站立指令下机身的漂移：平面速度和偏航角速度的绝对值之和（v4 新增）。
+
+    stand_still 只惩罚关节偏离默认姿态，不管机身在不在动；而速度跟踪是指数核，
+    对站立时几厘米每秒的慢速漂移几乎不扣分。这一项用绝对值（不用平方），
+    因为速度很小时平方接近 0，约束不住。
+    """
+    xp = _backend(s.lin_vel_b)
+    standing = xp.where(xp.linalg.norm(s.cmd) < 0.1, 1.0, 0.0)
+    return (xp.abs(s.lin_vel_b[0]) + xp.abs(s.lin_vel_b[1]) + xp.abs(s.ang_vel_b[2])) * standing
+
 
 def alive(s):
     """Constant survival bonus.
@@ -358,6 +369,7 @@ REWARD_TERMS = {
     "collision": collision,
     "feet_slip": feet_slip,
     "stand_still": stand_still,
+    "stand_drift": stand_drift,
     "alive": alive,
 }
 
@@ -382,6 +394,7 @@ DEFAULT_WEIGHTS = {
     "collision": -1.0,
     "feet_slip": -0.05,
     "stand_still": -0.5,
+    "stand_drift": 0.0,      # v4 新增；默认关闭，v1–v3 的行为不受影响
 }
 
 

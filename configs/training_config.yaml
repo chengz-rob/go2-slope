@@ -197,6 +197,7 @@ reward:
     collision: -1.0
     feet_slip: -0.05
     stand_still: -0.5
+    stand_drift: -2.0            # v4：站立时惩罚机身平移和转动（绝对值）
 
 training:
   algorithm: "PPO"
