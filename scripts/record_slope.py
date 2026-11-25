@@ -1,0 +1,339 @@
+"""斜坡项目的录像脚本：不用手动操作，按 eval_slope.py 的固定条件自动录视频。
+
+每个条件录一段（默认 8 秒），画面里有：
+  绿线 = 期望路线（从出生点沿指令方向的直线，贴着地面画）
+  红线 = 机身实际走过的轨迹
+  左上角文字 = 条件名、坡度、闭环设置、实时的航向漂移和横向偏移
+
+--mode both（默认）把"不加闭环"和"PI 闭环"并排放在同一个画面里，左右对比。
+
+用法：
+  python scripts/record_slope.py --model models/slope_v3_final.zip \
+      --vec-normalize models/slope_v3_vecnormalize.pkl \
+      --xml assets/unitree_go2/scene_slope20.xml --tag v3_20
+
+  # 只录几个条件
+  python scripts/record_slope.py ... --conditions slope_uphill slope_across cross_up
+
+  # 俯视（看路线偏离最清楚）
+  python scripts/record_slope.py ... --view top
+
+输出：videos/<tag>/<条件名>.mp4，以及把所有条件连在一起的 videos/<tag>/all.mp4
+如果报 OpenGL 相关的错误，先执行 export MUJOCO_GL=egl 再运行。
+"""
+import argparse
+import os
+import sys
+
+import imageio
+import mujoco
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+from envs.go2_env import Go2Env  # noqa: E402
+from eval_slope import CONDITIONS, heading  # noqa: E402  条件和朝向计算与评估完全一致
+
+GREEN = (0.1, 0.85, 0.2, 1.0)
+RED = (0.95, 0.15, 0.1, 1.0)
+LINE_LIFT = 0.015   # 线画在地面上方 1.5 cm，避免被地面遮住
+
+
+# --------------------------------------------------------------------------- #
+#  在渲染场景里画线
+# --------------------------------------------------------------------------- #
+
+def _add_segment(scene, p0, p1, rgba, width=0.012):
+    """往渲染场景里加一段胶囊体（只用于显示，不参与物理）。"""
+    if scene.ngeom >= scene.maxgeom:
+        return
+    g = scene.geoms[scene.ngeom]
+    mujoco.mjv_initGeom(g, mujoco.mjtGeom.mjGEOM_CAPSULE, np.zeros(3), np.zeros(3),
+                        np.zeros(9), np.asarray(rgba, dtype=np.float32))
+    p0 = np.asarray(p0, dtype=np.float64)
+    p1 = np.asarray(p1, dtype=np.float64)
+    if hasattr(mujoco, "mjv_connector"):          # MuJoCo ≥ 3.2
+        mujoco.mjv_connector(g, mujoco.mjtGeom.mjGEOM_CAPSULE, width, p0, p1)
+    else:                                          # 旧版本
+        mujoco.mjv_makeConnector(g, mujoco.mjtGeom.mjGEOM_CAPSULE, width,
+                                 *p0.tolist(), *p1.tolist())
+    scene.ngeom += 1
+
+
+def _ground_point(env, x, y):
+    z = env.terrain.height(x, y) if hasattr(env, "terrain") else 0.0
+    return np.array([x, y, z + LINE_LIFT])
+
+
+def _add_polyline(scene, env, xy_list, rgba):
+    for a, b in zip(xy_list[:-1], xy_list[1:]):
+        _add_segment(scene, _ground_point(env, *a), _ground_point(env, *b), rgba)
+
+
+# --------------------------------------------------------------------------- #
+#  单个条件
+# --------------------------------------------------------------------------- #
+
+class Recorder:
+    """一个环境 + 一个渲染器 + 一种闭环设置。"""
+
+    def __init__(self, env, predict, label, hold, kp, ki, wz_max, view, size):
+        self.env, self.predict, self.label = env, predict, label
+        self.hold_on, self.kp, self.ki, self.wz_max = hold, kp, ki, wz_max
+        self.view = view
+        w, h = size
+        self.renderer = mujoco.Renderer(env.model, height=h, width=w)
+        self.cam = mujoco.MjvCamera()
+        self.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
+        self.cam.trackbodyid = env.base_body_id
+
+    def start(self, x0, yaw0, cmd, seed, seconds):
+        env = self.env
+        env.spawn_x_range = (x0, x0)
+        env.spawn_y_range = (0.0, 0.0)
+        self.obs, _ = env.reset(seed=seed, options={"yaw": yaw0})
+        self.gait = "stand" if np.linalg.norm(cmd) < 0.1 else "trot"
+        env.set_command(lin_vel_x=cmd[0], lin_vel_y=cmd[1], ang_vel_yaw=cmd[2], gait=self.gait)
+        self.cmd = cmd
+        self.h0 = heading(env)
+        self.p0 = env.data.qpos[:2].copy()
+        self.hold = self.hold_on and cmd[2] == 0.0 and self.gait != "stand"
+        self.integ = 0.0
+        self.i_lim = 0.5 / self.ki if self.ki > 0 else 0.0
+        self.fell = False
+        self.trail = [tuple(self.p0)]
+
+        # 期望路线：从出生点沿"指令的运动方向"画直线
+        move = np.hypot(cmd[0], cmd[1])
+        if move > 0.05 and cmd[2] == 0.0:
+            d = self.h0 + np.arctan2(cmd[1], cmd[0])
+            length = move * seconds + 1.0
+            s = np.arange(0.0, length + 1e-9, 0.25)
+            self.ref = [(self.p0[0] + t * np.cos(d), self.p0[1] + t * np.sin(d)) for t in s]
+        else:
+            # 原地转、站立：画一条 0.8 m 的短线表示初始朝向
+            self.ref = [tuple(self.p0),
+                        (self.p0[0] + 0.8 * np.cos(self.h0), self.p0[1] + 0.8 * np.sin(self.h0))]
+        # 相机：behind = 从初始朝向的正后方看；top = 俯视
+        if self.view == "top":
+            self.cam.azimuth, self.cam.elevation, self.cam.distance = np.degrees(self.h0), -89.0, 4.0
+        else:
+            self.cam.azimuth, self.cam.elevation, self.cam.distance = np.degrees(self.h0), -30.0, 3.0
+
+    def step(self, step_i):
+        env = self.env
+        if self.fell:
+            return
+        if self.hold:
+            err = self.h0 - heading(env)
+            err = float(np.arctan2(np.sin(err), np.cos(err)))
+            self.integ = float(np.clip(self.integ + err * env.dt, -self.i_lim, self.i_lim))
+            env.command.ang_vel_yaw = float(np.clip(self.kp * err + self.ki * self.integ,
+                                                    -self.wz_max, self.wz_max))
+            self.obs = env._get_obs()
+        self.obs, _, terminated, _, _ = env.step(self.predict(self.obs))
+        if step_i % 5 == 0:
+            self.trail.append(tuple(env.data.qpos[:2]))
+        if terminated:
+            self.fell = True
+
+    def status(self):
+        """实时读数：航向漂移（度，正 = 左）、相对期望路线的横向偏移（米，正 = 左）、已走距离。"""
+        env = self.env
+        drift = np.degrees(np.arctan2(np.sin(heading(env) - self.h0), np.cos(heading(env) - self.h0)))
+        dp = env.data.qpos[:2] - self.p0
+        move = np.hypot(self.cmd[0], self.cmd[1])
+        if move > 0.05 and self.cmd[2] == 0.0:
+            d = self.h0 + np.arctan2(self.cmd[1], self.cmd[0])
+        else:
+            d = self.h0
+        along = dp[0] * np.cos(d) + dp[1] * np.sin(d)
+        side = -dp[0] * np.sin(d) + dp[1] * np.cos(d)
+        return drift, side, along
+
+    def frame(self):
+        self.renderer.update_scene(self.env.data, camera=self.cam)
+        scene = self.renderer.scene
+        _add_polyline(scene, self.env, self.ref, GREEN)
+        _add_polyline(scene, self.env, self.trail + [tuple(self.env.data.qpos[:2])], RED)
+        return self.renderer.render()
+
+    def close(self):
+        self.renderer.close()
+
+
+# --------------------------------------------------------------------------- #
+#  文字
+# --------------------------------------------------------------------------- #
+
+def _font(size):
+    try:
+        from PIL import ImageFont
+        try:
+            return ImageFont.load_default(size=size)    # Pillow ≥ 10.1
+        except TypeError:
+            return ImageFont.load_default()
+    except ImportError:
+        return None
+
+
+def annotate(img, lines, font, warn=False):
+    """在画面左上角写几行字（英文；默认字体不含中文）。"""
+    if font is None:
+        return img
+    from PIL import Image, ImageDraw
+    im = Image.fromarray(img)
+    dr = ImageDraw.Draw(im, "RGBA")
+    pad, lh = 8, font.size + 6 if hasattr(font, "size") else 16
+    w = max(dr.textlength(t, font=font) for t in lines) + 2 * pad
+    dr.rectangle([0, 0, w, pad * 2 + lh * len(lines)], fill=(0, 0, 0, 150))
+    for k, t in enumerate(lines):
+        color = (255, 90, 80) if (warn and k == len(lines) - 1) else (255, 255, 255)
+        dr.text((pad, pad + k * lh), t, font=font, fill=color)
+    return np.asarray(im)
+
+
+def title_card(text_lines, size, font, frames):
+    w, h = size
+    img = np.full((h, w, 3), 30, dtype=np.uint8)
+    if font is None:
+        return [img] * frames
+    from PIL import Image, ImageDraw
+    im = Image.fromarray(img)
+    dr = ImageDraw.Draw(im)
+    lh = (font.size if hasattr(font, "size") else 12) + 10
+    y = h // 2 - lh * len(text_lines) // 2
+    for t in text_lines:
+        tw = dr.textlength(t, font=font)
+        dr.text(((w - tw) / 2, y), t, font=font, fill=(255, 255, 255))
+        y += lh
+    return [np.asarray(im)] * frames
+
+
+# --------------------------------------------------------------------------- #
+#  主程序
+# --------------------------------------------------------------------------- #
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--model")
+    p.add_argument("--vec-normalize")
+    p.add_argument("--xml", default="assets/unitree_go2/scene_slope.xml")
+    p.add_argument("--tag", default="model")
+    p.add_argument("--slope-label", default=None,
+                   help="画面上显示的坡度文字，默认从文件名猜（scene_slope20 → 20 deg）")
+    p.add_argument("--conditions", nargs="+", default=None,
+                   help="要录的条件名，默认全部（见 eval_slope.py 的 CONDITIONS）")
+    p.add_argument("--seconds", type=float, default=8.0)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--mode", choices=("both", "hold", "nohold"), default="both",
+                   help="both = 左边不加闭环、右边 PI 闭环，并排对比")
+    p.add_argument("--heading-kp", type=float, default=2.0)
+    p.add_argument("--heading-ki", type=float, default=2.0)
+    p.add_argument("--heading-max", type=float, default=1.0)
+    p.add_argument("--view", choices=("behind", "top"), default="behind")
+    p.add_argument("--width", type=int, default=640)
+    p.add_argument("--height", type=int, default=480)
+    p.add_argument("--frame-every", type=int, default=2,
+                   help="每隔几步渲染一帧；2 表示 25 帧/秒，正好是实时速度")
+    p.add_argument("--outdir", default="videos")
+    p.add_argument("--terrain-est", action="store_true",
+                   help="v4a：观测里的地面法向用估计值（脚的位置拟合平面）")
+    p.add_argument("--dry-run", action="store_true",
+                   help="不加载模型，用零动作，只用来检查相机和画线")
+    args = p.parse_args()
+
+    if args.dry_run:
+        def predict(_obs):
+            return np.zeros(12)
+        obs_dim = None
+    else:
+        if not args.model or not args.vec_normalize:
+            p.error("需要 --model 和 --vec-normalize（或者用 --dry-run）")
+        from evaluate import load_policy
+        from stable_baselines3 import PPO
+        predict = load_policy(args.model, args.vec_normalize)
+        obs_dim = PPO.load(args.model, device="cpu").observation_space.shape[0]
+        print("模型观测维度：%d（%s地面法向）" % (obs_dim, "含" if obs_dim == 53 else "不含"))
+
+    slope = args.slope_label
+    if slope is None:
+        base = os.path.splitext(os.path.basename(args.xml))[0]
+        digits = base.replace("scene_slope", "")
+        slope = (digits if digits.isdigit() else "10") + " deg"
+
+    def make_env():
+        return Go2Env(xml_path=args.xml, randomize_dynamics=False, push_enabled=False,
+                      terrain_obs=(obs_dim == 53),
+                      terrain_obs_source=("estimated" if args.terrain_est else "true"),
+                      command_resample_interval_s=0.0, max_episode_steps=10 ** 9)
+
+    size = (args.width, args.height)
+    setups = {"both": [("no heading hold", False), ("PI heading hold", True)],
+              "hold": [("PI heading hold", True)],
+              "nohold": [("no heading hold", False)]}[args.mode]
+    recs = [Recorder(make_env(), predict, label, hold, args.heading_kp, args.heading_ki,
+                     args.heading_max, args.view, size) for label, hold in setups]
+
+    font = _font(max(12, args.height // 28))
+    big = _font(max(16, args.height // 16))
+    outdir = os.path.join(args.outdir, args.tag)
+    os.makedirs(outdir, exist_ok=True)
+    fps = int(round(1.0 / (recs[0].env.dt * args.frame_every)))
+    full = (args.width * len(recs), args.height)
+    all_writer = imageio.get_writer(os.path.join(outdir, "all.mp4"), fps=fps,
+                                    macro_block_size=1)
+
+    wanted = args.conditions or [c[0] for c in CONDITIONS]
+    unknown = set(wanted) - {c[0] for c in CONDITIONS}
+    if unknown:
+        p.error("未知条件：%s" % sorted(unknown))
+
+    steps = int(args.seconds / recs[0].env.dt)
+    for name, x0, yaw0, cmd in CONDITIONS:
+        if name not in wanted:
+            continue
+        print("录制 %-15s cmd=(%.1f, %.1f, %.1f)" % (name, *cmd))
+        for r in recs:
+            r.start(x0, yaw0, cmd, args.seed, args.seconds)
+        path = os.path.join(outdir, name + ".mp4")
+        writer = imageio.get_writer(path, fps=fps, macro_block_size=1)
+        card = title_card(["%s   slope %s" % (args.tag, slope), name,
+                           "cmd vx=%.1f vy=%.1f wz=%.1f" % cmd], full, big, fps)
+        for f in card:
+            all_writer.append_data(f)
+
+        for i in range(steps):
+            for r in recs:
+                r.step(i)
+            if i % args.frame_every:
+                continue
+            tiles = []
+            for r in recs:
+                drift, side, along = r.status()
+                lines = ["%s | %s | slope %s" % (args.tag, name, slope),
+                         r.label + ("" if r.hold or not r.hold_on else " (not used here)"),
+                         "t=%.1fs  heading drift %+.1f deg" % (i * r.env.dt, drift),
+                         "lateral offset %+.2f m  (forward %.2f m)" % (side, along)]
+                if r.fell:
+                    lines.append("FELL")
+                tiles.append(annotate(r.frame(), lines, font, warn=r.fell))
+            img = np.concatenate(tiles, axis=1)
+            writer.append_data(img)
+            all_writer.append_data(img)
+        writer.close()
+        for r in recs:
+            drift, side, along = r.status()
+            print("    %-18s 航向漂移 %+6.1f°  横向偏移 %+5.2f m  前进 %5.2f m%s"
+                  % (r.label, drift, side, along, "  摔倒" if r.fell else ""))
+
+    all_writer.close()
+    for r in recs:
+        r.close()
+        r.env.close()
+    print("已保存：%s/（每个条件一个 mp4，all.mp4 是全部连在一起）" % outdir)
+
+
+if __name__ == "__main__":
+    main()

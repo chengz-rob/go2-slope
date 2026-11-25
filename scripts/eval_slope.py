@@ -52,10 +52,12 @@ CONDITIONS = [
 
 FIELDS = ["condition", "seed", "fell", "cmd_vx", "cmd_vy", "cmd_wz",
           "vx", "vy", "wz", "rmse_vx", "rmse_vy", "rmse_wz",
-          "heading_drift_deg", "base_height", "pitch_deg", "disp_fwd", "disp_left"]
+          "heading_drift_deg", "base_height", "pitch_deg", "disp_fwd", "disp_left",
+          "normal_err_deg", "normal_err_p90"]
 
 NAN_KEYS = ["vx", "vy", "wz", "rmse_vx", "rmse_vy", "rmse_wz",
-            "heading_drift_deg", "base_height", "pitch_deg", "disp_fwd", "disp_left"]
+            "heading_drift_deg", "base_height", "pitch_deg", "disp_fwd", "disp_left",
+            "normal_err_deg", "normal_err_p90"]
 
 
 def _rotmat(env):
@@ -77,7 +79,7 @@ def pitch_deg(env):
 
 
 def run_trial(env, predict, x0, yaw0, cmd, steps, settle, seed,
-              heading_hold=False, kp=1.0, wz_max=1.0):
+              heading_hold=False, kp=1.0, wz_max=1.0, ki=0.0):
     env.spawn_x_range = (x0, x0)
     env.spawn_y_range = (0.0, 0.0)
     obs, _ = env.reset(seed=seed, options={"yaw": yaw0})
@@ -88,19 +90,24 @@ def run_trial(env, predict, x0, yaw0, cmd, steps, settle, seed,
     # 朝向闭环只用于"不转向、不站立"的指令；目标朝向 = 起始朝向
     hold = heading_hold and cmd[2] == 0.0 and gait != "stand"
 
-    vel, heights, pitches = [], [], []
+    vel, heights, pitches, nerr = [], [], [], []
     fell = False
+    integ = 0.0                                   # 朝向误差的积分（PI 的 I 项）
+    i_lim = 0.5 / ki if ki > 0 else 0.0           # 抗饱和：积分项贡献最多 ±0.5 rad/s
     for i in range(steps):
         if hold:
             err = h0 - heading(env)
             err = float(np.arctan2(np.sin(err), np.cos(err)))        # 包到 [-π, π]
-            env.command.ang_vel_yaw = float(np.clip(kp * err, -wz_max, wz_max))
+            integ = float(np.clip(integ + err * env.dt, -i_lim, i_lim))
+            env.command.ang_vel_yaw = float(np.clip(kp * err + ki * integ, -wz_max, wz_max))
             obs = env._get_obs()                                      # 让观测里的指令立即生效
         obs, _, terminated, truncated, info = env.step(predict(obs))
         if i >= settle:  # 前 settle 步是起步过渡，不计入
             vel.append([info["lin_vel_b"][0], info["lin_vel_b"][1], info["ang_vel_b"][2]])
             heights.append(info["base_height"])
             pitches.append(pitch_deg(env))
+            if "normal_err_deg" in info:          # v4a：估计法向与真值的夹角
+                nerr.append(info["normal_err_deg"])
         if terminated:
             fell = True
             break
@@ -128,7 +135,9 @@ def run_trial(env, predict, x0, yaw0, cmd, steps, settle, seed,
                heading_drift_deg=drift, base_height=float(np.mean(heights)),
                pitch_deg=float(np.mean(pitches)),
                disp_fwd=float(cs * dp[0] + sn * dp[1]),
-               disp_left=float(-sn * dp[0] + cs * dp[1]))
+               disp_left=float(-sn * dp[0] + cs * dp[1]),
+               normal_err_deg=float(np.mean(nerr)) if nerr else float("nan"),
+               normal_err_p90=float(np.percentile(nerr, 90)) if nerr else float("nan"))
     return row
 
 
@@ -145,7 +154,9 @@ def _ms(a):
 
 def _col(rs, key):
     """取一列数值；旧 CSV 没有这一列时返回 nan。"""
-    return np.array([float(r.get(key) or "nan") for r in rs])
+    def val(v):
+        return float("nan") if v is None or v == "" else float(v)   # 注意 0.0 是有效值，不能当成缺失
+    return np.array([val(r.get(key)) for r in rs])
 
 
 def summarize(rows):
@@ -157,7 +168,7 @@ def summarize(rows):
         if not rs:
             continue
         ax = names[main_axis(cmd)]
-        ok = [r for r in rs if not np.isnan(float(r[ax] or "nan"))]
+        ok = [r for r in rs if not np.isnan(_col([r], ax)[0])]
         drifts = _col(ok, "heading_drift_deg")
         out[name] = dict(
             name=name, ax=ax, cmd=cmd[main_axis(cmd)],
@@ -184,6 +195,19 @@ def print_summary(title, summary):
         print("%-15s %-4s %5.2f %4.0f%% %7.3f±%-6.3f %7.3f %+8.1f %8.1f %+8.1f %+8.2f" % (
             s["name"], s["ax"], s["cmd"], s["fall"] * 100, *s["ach"], s["rmse"][0],
             s["drift"][0], s["absdrift"][0], s["pitch"][0], s["left"][0]))
+
+
+def print_normal_error(rows):
+    """v4a：每个条件的地面法向估计误差（度）。只统计 settle 之后的步。"""
+    print("\n地面法向估计误差（估计值与真值的夹角，度）")
+    print("%-15s %10s %10s" % ("condition", "平均", "90%分位"))
+    for name, _, _, _ in CONDITIONS:
+        rs = [r for r in rows if r["condition"] == name]
+        if not rs:
+            continue
+        m = _ms(_col(rs, "normal_err_deg"))[0]
+        q = _ms(_col(rs, "normal_err_p90"))[0]
+        print("%-15s %10.2f %10.2f" % (name, m, q))
 
 
 def compare(paths):
@@ -222,9 +246,15 @@ def main():
     p.add_argument("--settle", type=int, default=50)    # 前 1 秒不计入
     p.add_argument("--outdir", default="experiments")
     p.add_argument("--heading-hold", action="store_true",
-                   help="不转向的指令使用朝向闭环：wz = kp × 朝向误差（限幅）")
+                   help="不转向的指令使用朝向闭环：wz = kp × 误差 + ki × 误差积分（限幅）")
     p.add_argument("--heading-kp", type=float, default=1.0)
     p.add_argument("--heading-max", type=float, default=1.0)
+    p.add_argument("--heading-ki", type=float, default=0.0,
+                   help="朝向闭环的积分增益；0 表示纯 P 控制")
+    p.add_argument("--terrain-est", action="store_true",
+                   help="v4a：观测里的地面法向用估计值（脚的位置拟合平面），而不是仿真真值")
+    p.add_argument("--est-tau", type=float, default=0.3,
+                   help="估计器的遗忘时间常数（秒）")
     p.add_argument("--compare", nargs="+")
     args = p.parse_args()
 
@@ -241,10 +271,19 @@ def main():
     obs_dim = PPO.load(args.model, device="cpu").observation_space.shape[0]
     print("模型观测维度：%d（%s地面法向）" % (obs_dim, "含" if obs_dim == 53 else "不含"))
     if args.heading_hold:
-        print("朝向闭环：开启（kp=%.2f，|wz| ≤ %.2f）" % (args.heading_kp, args.heading_max))
+        print("朝向闭环：开启（kp=%.2f，ki=%.2f，|wz| ≤ %.2f）"
+              % (args.heading_kp, args.heading_ki, args.heading_max))
 
+    if args.terrain_est and obs_dim != 53:
+        p.error("--terrain-est 只适用于 53 维观测的模型")
+    if obs_dim == 53:
+        print("地面法向：%s（估计器 tau = %.2f s）"
+              % ("估计值（v4a）" if args.terrain_est else "仿真真值（v3）", args.est_tau))
     env = Go2Env(xml_path=args.xml, randomize_dynamics=False, push_enabled=False,
                  terrain_obs=(obs_dim == 53),
+                 terrain_obs_source=("estimated" if args.terrain_est else "true"),
+                 estimate_terrain=(obs_dim == 53),   # 53 维模型总是运行估计器，报告估计误差
+                 estimator_tau=args.est_tau,
                  command_resample_interval_s=0.0,   # 指令由评估脚本控制，不自动重采样
                  max_episode_steps=args.steps + 10)
 
@@ -252,7 +291,7 @@ def main():
     for name, x0, yaw0, cmd in CONDITIONS:
         for seed in range(args.seeds):
             r = run_trial(env, predict, x0, yaw0, cmd, args.steps, args.settle, seed,
-                          args.heading_hold, args.heading_kp, args.heading_max)
+                          args.heading_hold, args.heading_kp, args.heading_max, args.heading_ki)
             r.update(condition=name, seed=seed)
             rows.append(r)
         print("  done: %s" % name)
@@ -266,6 +305,8 @@ def main():
 
     print_summary("[%s]  %d seeds × %d 秒" % (args.tag, args.seeds, args.steps // 50),
                   summarize(rows))
+    if obs_dim == 53:
+        print_normal_error(rows)
     print("\n已保存：%s" % path)
 
 
