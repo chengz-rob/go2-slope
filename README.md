@@ -237,6 +237,6 @@ python scripts/play.py --model models/slope_v3_final.zip \
 
 ## 10. Acknowledgements
 
-- [N1CKX-MU/quadruped-rl-locomotion](https://github.com/N1CKX-MU/quadruped-rl-locomotion): the environment, rewards, gait and command code, and the training scripts this project builds on. Files marked *(original)* or *(modified)* above come from that project. It has no license file; its code is used here with attribution.
+- [N1CKX-MU/quadruped-rl-locomotion](https://github.com/N1CKX-MU/quadruped-rl-locomotion): the environment, rewards, gait and command code, and the training scripts this project builds on. Files marked *(original)* or *(modified)* above come from that project. That project has no license file, so all rights to the code taken from it remain with its author. If the author would prefer this repository not to be public, please open an issue and I will take it down.
 - [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie): the Unitree Go2 model, under the license in `assets/unitree_go2/LICENSE`.
 - [MuJoCo](https://mujoco.org/), [Gymnasium](https://gymnasium.farama.org/) and [Stable-Baselines3](https://github.com/DLR-RM/stable-baselines3).
