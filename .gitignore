@@ -1,4 +1,12 @@
 logs/
-models/
+models/*
+!models/slope_v3_final.zip
+!models/slope_v3_vecnormalize.pkl
 __pycache__/
 *.pyc
+
+.venv/
+scripts/record_demo.py
+experiments/
+scripts/make_readme_figures.py
+videos/

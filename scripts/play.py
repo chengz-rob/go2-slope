@@ -54,7 +54,7 @@ HEIGHT_STEP = 0.01
 
 
 def base_heading(env):
-    """机身 x 轴在水平面上的朝向（弧度），逆时针为正。"""
+    """Heading of the body x axis in the horizontal plane (rad), counter-clockwise positive."""
     R = np.zeros(9)
     mujoco.mju_quat2Mat(R, env.data.qpos[3:7])
     return float(np.arctan2(R[3], R[0]))
@@ -63,7 +63,7 @@ def base_heading(env):
 class Teleop:
     """Mutable command state driven by the viewer's key callback."""
 
-    def __init__(self, env, heading_hold=False, kp=2.0, wz_max=1.0):
+    def __init__(self, env, heading_hold=False, kp=2.0, wz_max=1.0, ki=0.0):
         self.env = env
         self.vx = 0.0
         self.vy = 0.0
@@ -72,11 +72,13 @@ class Teleop:
         self.freq = 2.0
         self.height = 0.30
         self.reset_requested = False
-        # 朝向闭环
+        # heading hold
         self.heading_hold = heading_hold
         self.kp = kp
         self.wz_max = wz_max
-        self.target_heading = None   # 目标朝向；None 表示下一步记录当前朝向
+        self.target_heading = None   # target heading; None = record the current heading on the next step
+        self.ki = ki
+        self.integ = 0.0             # integral of the heading error (the I term of PI)
 
     def apply(self):
         self.env.set_command(
@@ -94,19 +96,24 @@ class Teleop:
         return abs(self.vx) < 0.05 and abs(self.vy) < 0.05 and abs(self.yaw) < 0.05
 
     def hold_heading(self):
-        """朝向闭环：不转向、不站立时，用朝向误差算转向指令。返回 True 表示改了指令。"""
+        """PI heading hold: when not turning and not standing, compute the yaw-rate command from the heading error. Returns True if the command was changed."""
         if not self.heading_hold:
             return False
         h = base_heading(self.env)
         if self._is_stopped() or abs(self.yaw) >= 0.05:
-            # 站立或正在手动转向：不干预，只把目标朝向更新为当前朝向
+            # standing or turning manually: do not intervene; target = current heading, reset the integral
             self.target_heading = h
+            self.integ = 0.0
             return False
-        if self.target_heading is None:
+        if self.target_heading is None:          # just reset: record a new target and reset the integral
             self.target_heading = h
+            self.integ = 0.0
         err = self.target_heading - h
-        err = float(np.arctan2(np.sin(err), np.cos(err)))   # 包到 [-π, π]
-        self.env.command.ang_vel_yaw = float(np.clip(self.kp * err, -self.wz_max, self.wz_max))
+        err = float(np.arctan2(np.sin(err), np.cos(err)))   # wrap to [-pi, pi]
+        i_lim = 0.5 / self.ki if self.ki > 0 else 0.0       # anti-windup: integral term contributes at most +/-0.5 rad/s
+        self.integ = float(np.clip(self.integ + err * self.env.dt, -i_lim, i_lim))
+        wz = self.kp * err + self.ki * self.integ
+        self.env.command.ang_vel_yaw = float(np.clip(wz, -self.wz_max, self.wz_max))
         return True
 
     def describe(self):
@@ -221,15 +228,22 @@ def main():
     p.add_argument("--realtime", type=float, default=1.0,
                    help="Playback speed multiplier.")
     p.add_argument("--heading-hold", action="store_true",
-                   help="朝向闭环：不转向时自动保持朝向")
+                   help="Heading hold: keep the heading automatically when not turning")
     p.add_argument("--heading-kp", type=float, default=2.0)
     p.add_argument("--heading-max", type=float, default=1.0)
-    p.add_argument("--terrain-obs", action="store_true", help="v3 模型：观测含地面法向")
+    p.add_argument("--heading-ki", type=float, default=2.0,
+                   help="Integral gain of the heading controller; 0 means pure P control")
+    p.add_argument("--terrain-obs", action="store_true", help="v3 models: observation includes the ground normal")
+    p.add_argument("--terrain-est", action="store_true",
+                   help="v4a: use the geometrically estimated ground normal in the observation (requires --terrain-obs)")
     args = p.parse_args()
+    if args.terrain_est and not args.terrain_obs:
+        p.error("--terrain-est requires --terrain-obs (53-D models only)")
 
     env = Go2Env(
         xml_path=args.xml,
         terrain_obs=args.terrain_obs,
+        terrain_obs_source="estimated" if args.terrain_est else "true",
         randomize_dynamics=False,
         push_enabled=False,
         max_episode_steps=10 ** 9,      # never truncate; you are driving
@@ -248,9 +262,10 @@ def main():
             vecnorm = guess if os.path.exists(guess) else None
         predict = load_policy(args.model, vecnorm)
 
-    teleop = Teleop(env, args.heading_hold, args.heading_kp, args.heading_max)
+    teleop = Teleop(env, args.heading_hold, args.heading_kp, args.heading_max, args.heading_ki)
     if args.heading_hold:
-        print("朝向闭环：开启（kp=%.1f，|wz| ≤ %.1f）" % (args.heading_kp, args.heading_max))
+        print("Heading hold: on (kp=%.1f, ki=%.1f, |wz| <= %.1f)"
+              % (args.heading_kp, args.heading_ki, args.heading_max))
     obs, _ = env.reset(seed=0)
     teleop.apply()
 
@@ -272,11 +287,12 @@ def main():
             if teleop.reset_requested:
                 obs, _ = env.reset()
                 teleop.apply()
-                teleop.target_heading = None
                 teleop.reset_requested = False
+                teleop.target_heading = None          # record a new target heading after reset
 
+            # heading hold: if the command changed, rebuild the observation so it takes effect immediately
             if teleop.hold_heading():
-                obs = env._get_obs()   # 让观测里的转向指令立即生效
+                obs = env._get_obs()
 
             action = predict(obs)
             obs, _, terminated, _, _ = env.step(action)

@@ -52,7 +52,7 @@ from envs.commands import Command, CommandRanges, CommandSampler
 from envs.paths import REPO_ROOT as _REPO_ROOT  # noqa: F401
 from envs.paths import resolve_asset_path
 from envs.terrain import Terrain #1
-from envs.terrain_estimator import SlopeEstimator  # 斜坡项目 v4a：用本体感受估计地面法向
+from envs.terrain_estimator import SlopeEstimator  # slope project v4a: ground-normal estimate from proprioception
 
 
 class Go2Env(gym.Env):
@@ -138,12 +138,12 @@ class Go2Env(gym.Env):
         # Slope project: spawn position ranges (world frame, m)
         spawn_x_range=(0.0, 0.0),
         spawn_y_range=(0.0, 0.0),
-        slope_range_deg=None,        # 斜坡项目 v2：每回合随机坡度（度），None = 用 XML 里的坡度
-        friction_range=(0.4, 1.4),   # 斜坡项目 v2：摩擦随机化范围（原来写死在代码里）
-        terrain_obs=False,           # 斜坡项目 v3：观测末尾加入机身坐标系下的地面法向（特权信息）
-        terrain_obs_source="true",   # 斜坡项目 v4a："true" = 仿真真值；"estimated" = 由脚的位置估计
-        estimate_terrain=False,      # 斜坡项目 v4a：即使观测用真值，也运行估计器并在 info 里报告误差
-        estimator_tau=0.3,           # 斜坡项目 v4a：估计器的遗忘时间常数（秒）
+        slope_range_deg=None,        # slope project v2: per-episode random slope (deg); None = use the slope in the XML
+        friction_range=(0.4, 1.4),   # slope project v2: friction randomization range (was hard-coded)
+        terrain_obs=False,           # slope project v3: append the body-frame ground normal to the observation (privileged)
+        terrain_obs_source="true",   # slope project v4a: "true" = simulator ground truth; "estimated" = estimated from foot positions; "flat" = always flat (diagnostic)
+        estimate_terrain=False,      # slope project v4a: run the estimator and report its error in info even when the observation uses ground truth
+        estimator_tau=0.3,           # slope project v4a: estimator forgetting time constant (s)
 
         render_mode=None,
         render_size=(640, 480),
@@ -168,8 +168,8 @@ class Go2Env(gym.Env):
         self.slope_range = None if slope_range_deg is None else tuple(np.radians(slope_range_deg))
         self.friction_range = tuple(friction_range)
         self.terrain_obs = bool(terrain_obs)
-        if terrain_obs_source not in ("true", "estimated"):
-            raise ValueError("terrain_obs_source must be 'true' or 'estimated', got %r"
+        if terrain_obs_source not in ("true", "estimated", "flat"):
+            raise ValueError("terrain_obs_source must be 'true', 'estimated' or 'flat', got %r"
                              % (terrain_obs_source,))
         self.terrain_obs_source = terrain_obs_source
         self._run_estimator = bool(estimate_terrain) or terrain_obs_source == "estimated"
@@ -237,7 +237,7 @@ class Go2Env(gym.Env):
         # rather than through it (B21).
         self.foot_radius = float(self.model.geom_size[self.foot_geom_ids[0]][0])
 
-        # 斜坡项目 v4a：地面法向估计器（只用关节角、足端接触、IMU 姿态）
+        # Slope project v4a: ground-normal estimator (uses only joint angles, foot contacts and IMU attitude)
         self.slope_est = (SlopeEstimator(self.model, self.foot_geom_ids, tau=self.estimator_tau)
                           if self._run_estimator else None)
         self._est_normal_b = np.array([0.0, 0.0, 1.0])
@@ -495,18 +495,20 @@ class Go2Env(gym.Env):
         return self._proj_gravity
 
     def _true_terrain_normal_b(self):
-        """脚下地面的法向量（仿真真值），表示在机身坐标系下（v3 特权信息）。"""
+        """Normal of the ground under the robot (simulator ground truth), in the body frame (v3 privileged info)."""
         n_w = self.terrain.normal_at(self.data.qpos[0], self.data.qpos[1])
         return self.quat_rotate_inverse(self.data.qpos[3:7], n_w)
 
     def _terrain_normal_b(self):
-        """观测里用的地面法向：v3 用真值；v4a（terrain_obs_source="estimated"）用估计值。"""
+        """Ground normal used in the observation: ground truth for v3; the estimate for v4a (terrain_obs_source="estimated")."""
         if self.terrain_obs_source == "estimated":
             return self._est_normal_b.copy()
+        if self.terrain_obs_source == "flat":     # diagnostic: always tell the policy the ground is flat (normal = straight up)
+            return -self._projected_gravity()
         return self._true_terrain_normal_b()
 
     def _update_estimator(self, contacts, dt=None):
-        """v4a：用当前关节角、足端接触和机身姿态更新地面法向估计。"""
+        """v4a: update the ground-normal estimate from current joint angles, foot contacts and base attitude."""
         if self.slope_est is None:
             return
         self._est_normal_b = self.slope_est.update(
@@ -596,7 +598,7 @@ class Go2Env(gym.Env):
             [np.sin(phase_rad), np.cos(phase_rad)],
         ])
         
-        if self.terrain_obs:   # v3：观测末尾拼上地面法向（3 维）
+        if self.terrain_obs:   # v3: append the ground normal (3-D) to the observation
             obs = np.concatenate([obs, self._terrain_normal_b()])
 
         if self.obs_noise_scale > 0.0:
@@ -712,17 +714,17 @@ class Go2Env(gym.Env):
         self.data.qpos[7:] += self.np_random.uniform(-n, n, size=self.n_joints)
         self.data.qpos[2] += self.np_random.uniform(-0.02, 0.05)
 
-        if options is not None and "yaw" in options:   # 评估用：指定初始朝向
+        if options is not None and "yaw" in options:   # evaluation: fixed initial heading
             yaw = float(options["yaw"])
         else:
             yaw = self.np_random.uniform(-np.pi, np.pi)
 
         roll_pitch = self.np_random.uniform(-0.05, 0.05, size=2)
         self.data.qpos[3:7] = self._euler_to_quat(roll_pitch[0], roll_pitch[1], yaw)
-                # ---- 斜坡项目 v2：设置本回合的坡度（必须在计算出生高度之前）----
-        if options is not None and "slope_deg" in options:      # 评估用：指定坡度
+        # ---- Slope project v2: set this episode's slope (must happen before the spawn height is computed) ----
+        if options is not None and "slope_deg" in options:      # evaluation: fixed slope
             self.terrain.set_slope(self.model, np.radians(float(options["slope_deg"])))
-        elif self.slope_range is not None:                       # 训练用：每回合随机坡度
+        elif self.slope_range is not None:                       # training: random slope per episode
             self.terrain.set_slope(self.model, self.np_random.uniform(*self.slope_range))
         # ---- Slope project: random spawn position, placed on the ground ----
         x = self.np_random.uniform(*self.spawn_x_range)
@@ -763,7 +765,7 @@ class Go2Env(gym.Env):
 
         self._refresh_frame_cache()
 
-        # v4a：估计器从"平地"假设重新开始，再用出生时的接触更新一次
+        # v4a: restart the estimator from the flat-ground assumption, then update once with the contacts at spawn
         if self.slope_est is not None:
             self.slope_est.reset()
             self._update_estimator(self._contact_state()[0], dt=0.0)
@@ -825,7 +827,7 @@ class Go2Env(gym.Env):
         air_time_at_landing = self._feet_air_time * first_contact
         self._feet_air_time = np.where(contacts > 0.5, 0.0, self._feet_air_time + self.dt)
         self._last_contact = contacts
-        self._update_estimator(contacts)   # v4a：在生成本步观测之前更新地面法向估计
+        self._update_estimator(contacts)   # v4a: update the ground-normal estimate before this step's observation is built
 
         state = self._build_reward_state(
             contacts, undesired, first_contact, air_time_at_landing
@@ -884,7 +886,7 @@ class Go2Env(gym.Env):
             ),
         }
         self._tracking_scores.append(info["tracking_score"])
-        if self.slope_est is not None:   # v4a：估计法向与真值的夹角（度）
+        if self.slope_est is not None:   # v4a: angle between estimated and true normal (deg)
             n_t = self._true_terrain_normal_b()
             c = float(np.clip(np.dot(n_t, self._est_normal_b), -1.0, 1.0))
             info["normal_err_deg"] = float(np.degrees(np.arccos(c)))

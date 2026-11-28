@@ -1,25 +1,26 @@
-"""斜坡项目的录像脚本：不用手动操作，按 eval_slope.py 的固定条件自动录视频。
+"""Video recording for the slope project: records the fixed conditions of
+eval_slope.py automatically, with no manual driving.
 
-每个条件录一段（默认 8 秒），画面里有：
-  绿线 = 期望路线（从出生点沿指令方向的直线，贴着地面画）
-  红线 = 机身实际走过的轨迹
-  左上角文字 = 条件名、坡度、闭环设置、实时的航向漂移和横向偏移
+One clip per condition (8 s by default). The frame shows:
+  green line = intended path (straight line from the spawn point along the command direction, drawn on the ground)
+  red line   = path actually travelled by the base
+  top-left text = condition name, slope, heading-hold setting, live heading drift and lateral offset
 
---mode both（默认）把"不加闭环"和"PI 闭环"并排放在同一个画面里，左右对比。
+--mode both (default) puts "no heading hold" and "PI heading hold" side by side in one frame.
 
-用法：
+Usage:
   python scripts/record_slope.py --model models/slope_v3_final.zip \
       --vec-normalize models/slope_v3_vecnormalize.pkl \
       --xml assets/unitree_go2/scene_slope20.xml --tag v3_20
 
-  # 只录几个条件
+  # Record only some conditions
   python scripts/record_slope.py ... --conditions slope_uphill slope_across cross_up
 
-  # 俯视（看路线偏离最清楚）
+  # Top view (shows path deviation most clearly)
   python scripts/record_slope.py ... --view top
 
-输出：videos/<tag>/<条件名>.mp4，以及把所有条件连在一起的 videos/<tag>/all.mp4
-如果报 OpenGL 相关的错误，先执行 export MUJOCO_GL=egl 再运行。
+Output: videos/<tag>/<condition>.mp4, plus videos/<tag>/all.mp4 with all conditions concatenated.
+If you get OpenGL errors, run `export MUJOCO_GL=egl` first.
 """
 import argparse
 import os
@@ -33,19 +34,19 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 from envs.go2_env import Go2Env  # noqa: E402
-from eval_slope import CONDITIONS, heading  # noqa: E402  条件和朝向计算与评估完全一致
+from eval_slope import CONDITIONS, heading  # noqa: E402  conditions and heading computation identical to the evaluation
 
 GREEN = (0.1, 0.85, 0.2, 1.0)
 RED = (0.95, 0.15, 0.1, 1.0)
-LINE_LIFT = 0.015   # 线画在地面上方 1.5 cm，避免被地面遮住
+LINE_LIFT = 0.015   # draw lines 1.5 cm above the ground so the ground does not hide them
 
 
 # --------------------------------------------------------------------------- #
-#  在渲染场景里画线
+#  Drawing lines in the rendered scene
 # --------------------------------------------------------------------------- #
 
 def _add_segment(scene, p0, p1, rgba, width=0.012):
-    """往渲染场景里加一段胶囊体（只用于显示，不参与物理）。"""
+    """Add a capsule segment to the rendered scene (display only, not part of the physics)."""
     if scene.ngeom >= scene.maxgeom:
         return
     g = scene.geoms[scene.ngeom]
@@ -55,7 +56,7 @@ def _add_segment(scene, p0, p1, rgba, width=0.012):
     p1 = np.asarray(p1, dtype=np.float64)
     if hasattr(mujoco, "mjv_connector"):          # MuJoCo ≥ 3.2
         mujoco.mjv_connector(g, mujoco.mjtGeom.mjGEOM_CAPSULE, width, p0, p1)
-    else:                                          # 旧版本
+    else:                                          # older versions
         mujoco.mjv_makeConnector(g, mujoco.mjtGeom.mjGEOM_CAPSULE, width,
                                  *p0.tolist(), *p1.tolist())
     scene.ngeom += 1
@@ -72,11 +73,11 @@ def _add_polyline(scene, env, xy_list, rgba):
 
 
 # --------------------------------------------------------------------------- #
-#  单个条件
+#  A single condition
 # --------------------------------------------------------------------------- #
 
 class Recorder:
-    """一个环境 + 一个渲染器 + 一种闭环设置。"""
+    """One environment + one renderer + one heading-hold setting."""
 
     def __init__(self, env, predict, label, hold, kp, ki, wz_max, view, size):
         self.env, self.predict, self.label = env, predict, label
@@ -104,7 +105,7 @@ class Recorder:
         self.fell = False
         self.trail = [tuple(self.p0)]
 
-        # 期望路线：从出生点沿"指令的运动方向"画直线
+        # intended path: straight line from the spawn point along the commanded direction of motion
         move = np.hypot(cmd[0], cmd[1])
         if move > 0.05 and cmd[2] == 0.0:
             d = self.h0 + np.arctan2(cmd[1], cmd[0])
@@ -112,10 +113,10 @@ class Recorder:
             s = np.arange(0.0, length + 1e-9, 0.25)
             self.ref = [(self.p0[0] + t * np.cos(d), self.p0[1] + t * np.sin(d)) for t in s]
         else:
-            # 原地转、站立：画一条 0.8 m 的短线表示初始朝向
+            # turning in place / standing: a short 0.8 m line marks the initial heading
             self.ref = [tuple(self.p0),
                         (self.p0[0] + 0.8 * np.cos(self.h0), self.p0[1] + 0.8 * np.sin(self.h0))]
-        # 相机：behind = 从初始朝向的正后方看；top = 俯视
+        # camera: behind = looking from directly behind the initial heading; top = top-down view
         if self.view == "top":
             self.cam.azimuth, self.cam.elevation, self.cam.distance = np.degrees(self.h0), -89.0, 4.0
         else:
@@ -139,7 +140,7 @@ class Recorder:
             self.fell = True
 
     def status(self):
-        """实时读数：航向漂移（度，正 = 左）、相对期望路线的横向偏移（米，正 = 左）、已走距离。"""
+        """Live readout: heading drift (deg, + = left), lateral offset from the intended path (m, + = left), distance travelled."""
         env = self.env
         drift = np.degrees(np.arctan2(np.sin(heading(env) - self.h0), np.cos(heading(env) - self.h0)))
         dp = env.data.qpos[:2] - self.p0
@@ -164,7 +165,7 @@ class Recorder:
 
 
 # --------------------------------------------------------------------------- #
-#  文字
+#  Text
 # --------------------------------------------------------------------------- #
 
 def _font(size):
@@ -179,7 +180,7 @@ def _font(size):
 
 
 def annotate(img, lines, font, warn=False):
-    """在画面左上角写几行字（英文；默认字体不含中文）。"""
+    """Write a few lines of text in the top-left corner (English only; the default font has no CJK glyphs)."""
     if font is None:
         return img
     from PIL import Image, ImageDraw
@@ -212,7 +213,7 @@ def title_card(text_lines, size, font, frames):
 
 
 # --------------------------------------------------------------------------- #
-#  主程序
+#  Main
 # --------------------------------------------------------------------------- #
 
 def main():
@@ -222,13 +223,13 @@ def main():
     p.add_argument("--xml", default="assets/unitree_go2/scene_slope.xml")
     p.add_argument("--tag", default="model")
     p.add_argument("--slope-label", default=None,
-                   help="画面上显示的坡度文字，默认从文件名猜（scene_slope20 → 20 deg）")
+                   help="Slope label shown in the frame; guessed from the file name by default (scene_slope20 -> 20 deg)")
     p.add_argument("--conditions", nargs="+", default=None,
-                   help="要录的条件名，默认全部（见 eval_slope.py 的 CONDITIONS）")
+                   help="Condition names to record; all by default (see CONDITIONS in eval_slope.py)")
     p.add_argument("--seconds", type=float, default=8.0)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--mode", choices=("both", "hold", "nohold"), default="both",
-                   help="both = 左边不加闭环、右边 PI 闭环，并排对比")
+                   help="both = no heading hold on the left, PI heading hold on the right, side by side")
     p.add_argument("--heading-kp", type=float, default=2.0)
     p.add_argument("--heading-ki", type=float, default=2.0)
     p.add_argument("--heading-max", type=float, default=1.0)
@@ -236,12 +237,12 @@ def main():
     p.add_argument("--width", type=int, default=640)
     p.add_argument("--height", type=int, default=480)
     p.add_argument("--frame-every", type=int, default=2,
-                   help="每隔几步渲染一帧；2 表示 25 帧/秒，正好是实时速度")
+                   help="Render one frame every N steps; 2 gives 25 fps, i.e. real time")
     p.add_argument("--outdir", default="videos")
     p.add_argument("--terrain-est", action="store_true",
-                   help="v4a：观测里的地面法向用估计值（脚的位置拟合平面）")
+                   help="v4a: use the estimated ground normal (plane fitted to the feet) in the observation")
     p.add_argument("--dry-run", action="store_true",
-                   help="不加载模型，用零动作，只用来检查相机和画线")
+                   help="Do not load a model; use zero actions, only to check the camera and line drawing")
     args = p.parse_args()
 
     if args.dry_run:
@@ -250,12 +251,12 @@ def main():
         obs_dim = None
     else:
         if not args.model or not args.vec_normalize:
-            p.error("需要 --model 和 --vec-normalize（或者用 --dry-run）")
+            p.error("--model and --vec-normalize are required (or use --dry-run)")
         from evaluate import load_policy
         from stable_baselines3 import PPO
         predict = load_policy(args.model, args.vec_normalize)
         obs_dim = PPO.load(args.model, device="cpu").observation_space.shape[0]
-        print("模型观测维度：%d（%s地面法向）" % (obs_dim, "含" if obs_dim == 53 else "不含"))
+        print("Model observation dim: %d (%s ground normal)" % (obs_dim, "with" if obs_dim == 53 else "without"))
 
     slope = args.slope_label
     if slope is None:
@@ -288,13 +289,13 @@ def main():
     wanted = args.conditions or [c[0] for c in CONDITIONS]
     unknown = set(wanted) - {c[0] for c in CONDITIONS}
     if unknown:
-        p.error("未知条件：%s" % sorted(unknown))
+        p.error("Unknown conditions: %s" % sorted(unknown))
 
     steps = int(args.seconds / recs[0].env.dt)
     for name, x0, yaw0, cmd in CONDITIONS:
         if name not in wanted:
             continue
-        print("录制 %-15s cmd=(%.1f, %.1f, %.1f)" % (name, *cmd))
+        print("Recording %-15s cmd=(%.1f, %.1f, %.1f)" % (name, *cmd))
         for r in recs:
             r.start(x0, yaw0, cmd, args.seed, args.seconds)
         path = os.path.join(outdir, name + ".mp4")
@@ -325,14 +326,14 @@ def main():
         writer.close()
         for r in recs:
             drift, side, along = r.status()
-            print("    %-18s 航向漂移 %+6.1f°  横向偏移 %+5.2f m  前进 %5.2f m%s"
-                  % (r.label, drift, side, along, "  摔倒" if r.fell else ""))
+            print("    %-18s heading drift %+6.1f°  lateral offset %+5.2f m  forward %5.2f m%s"
+                  % (r.label, drift, side, along, "  FELL" if r.fell else ""))
 
     all_writer.close()
     for r in recs:
         r.close()
         r.env.close()
-    print("已保存：%s/（每个条件一个 mp4，all.mp4 是全部连在一起）" % outdir)
+    print("Saved: %s/ (one mp4 per condition; all.mp4 has them all concatenated)" % outdir)
 
 
 if __name__ == "__main__":

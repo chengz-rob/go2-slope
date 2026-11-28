@@ -1,21 +1,23 @@
-"""斜坡项目的定量评估。
+"""Quantitative evaluation for the slope project.
 
-在固定条件下（地形 × 朝向 × 指令）测量：速度跟踪、摔倒率、航向漂移、俯仰角、位移。
-每个条件用多个随机种子重复，结果打印成表格并保存为 CSV，方便不同模型对比。
+Under fixed conditions (terrain x heading x command) it measures velocity
+tracking, fall rate, heading drift, pitch and displacement. Each condition is
+repeated over several random seeds; results are printed as a table and saved
+to CSV so that different models can be compared.
 
-用法：
-  # 评估一个模型（自动识别 50 维 / 53 维观测）
+Usage:
+  # Evaluate a model (50-D / 53-D observation detected automatically)
   python scripts/eval_slope.py --model models/slope_v3_final.zip \
       --vec-normalize models/slope_v3_vecnormalize.pkl \
       --xml assets/unitree_go2/scene_slope20.xml --tag slope_v3_20
 
-  # 开启朝向闭环（部署端的朝向保持，不需要重新训练）
+  # Enable the heading controller (deployment-side heading hold, no retraining)
   python scripts/eval_slope.py ... --heading-hold --tag slope_v3_20_hold
 
-  # 对比多个 CSV（按条件名对齐，旧 CSV 缺少的条件显示"无数据"）
+  # Compare several CSVs (aligned by condition name; conditions missing from older CSVs show "(no data)")
   python scripts/eval_slope.py --compare experiments/eval_a.csv experiments/eval_b.csv
 
-依赖 go2_env.py：reset 支持 options={"yaw": ...}；terrain_obs 参数（v3）。
+Requires go2_env.py: reset accepts options={"yaw": ...}; the terrain_obs argument (v3).
 """
 import argparse
 import csv
@@ -29,25 +31,25 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 from envs.go2_env import Go2Env  # noqa: E402
-from evaluate import load_policy  # noqa: E402  复用原项目的模型 + 归一化加载
+from evaluate import load_policy  # noqa: E402  reuse the original project's model + normalization loader
 
-FLAT_X, SLOPE_X = -3.0, 8.0   # 平地出生点、斜坡出生点（交界线在 x = 2）
+FLAT_X, SLOPE_X = -3.0, 8.0   # flat spawn x, slope spawn x (boundary at x = 2)
 
-# (条件名, 出生 x, 初始朝向 yaw, 指令 (vx, vy, wz))
-# 朝向 yaw = 0 表示机身朝 +x，也就是朝上坡方向
+# (condition name, spawn x, initial yaw, command (vx, vy, wz))
+# yaw = 0 means the body faces +x, i.e. uphill
 CONDITIONS = [
-    ("flat_forward",   FLAT_X,  0.0,       (0.5, 0.0, 0.0)),  # 平地前进
-    ("slope_uphill",   SLOPE_X, 0.0,       (0.5, 0.0, 0.0)),  # 斜坡上，朝上坡前进
-    ("slope_downhill", SLOPE_X, np.pi,     (0.5, 0.0, 0.0)),  # 斜坡上，朝下坡前进
-    ("slope_across",   SLOPE_X, np.pi / 2, (0.5, 0.0, 0.0)),  # 斜坡上，沿等高线横穿前进
-    ("flat_lateral",   FLAT_X,  0.0,       (0.0, 0.3, 0.0)),  # 平地横移
-    ("slope_lateral",  SLOPE_X, 0.0,       (0.0, 0.3, 0.0)),  # 斜坡上，正对上坡横移
-    ("flat_turn",      FLAT_X,  0.0,       (0.0, 0.0, 0.8)),  # 平地原地转
-    ("slope_turn",     SLOPE_X, 0.0,       (0.0, 0.0, 0.8)),  # 斜坡上原地转
-    ("cross_up",       0.0,     0.0,       (0.5, 0.0, 0.0)),  # 从平地走上斜坡（约第 4 秒过交界线）
-    ("cross_down",     4.0,     np.pi,     (0.5, 0.0, 0.0)),  # 从斜坡走回平地
-    ("flat_stand",     FLAT_X,  0.0,       (0.0, 0.0, 0.0)),  # 平地原地站立（看会不会自己挪动）
-    ("slope_stand",    SLOPE_X, 0.0,       (0.0, 0.0, 0.0)),  # 斜坡上原地站立，正对上坡
+    ("flat_forward",   FLAT_X,  0.0,       (0.5, 0.0, 0.0)),  # flat ground, forward
+    ("slope_uphill",   SLOPE_X, 0.0,       (0.5, 0.0, 0.0)),  # on the slope, walking uphill
+    ("slope_downhill", SLOPE_X, np.pi,     (0.5, 0.0, 0.0)),  # on the slope, walking downhill
+    ("slope_across",   SLOPE_X, np.pi / 2, (0.5, 0.0, 0.0)),  # on the slope, walking across along the contour
+    ("flat_lateral",   FLAT_X,  0.0,       (0.0, 0.3, 0.0)),  # flat ground, strafing
+    ("slope_lateral",  SLOPE_X, 0.0,       (0.0, 0.3, 0.0)),  # on the slope, facing uphill, strafing
+    ("flat_turn",      FLAT_X,  0.0,       (0.0, 0.0, 0.8)),  # flat ground, turning in place
+    ("slope_turn",     SLOPE_X, 0.0,       (0.0, 0.0, 0.8)),  # on the slope, turning in place
+    ("cross_up",       0.0,     0.0,       (0.5, 0.0, 0.0)),  # from flat ground onto the slope (crosses the boundary at ~4 s)
+    ("cross_down",     4.0,     np.pi,     (0.5, 0.0, 0.0)),  # from the slope back onto flat ground
+    ("flat_stand",     FLAT_X,  0.0,       (0.0, 0.0, 0.0)),  # flat ground, standing still (does it drift?)
+    ("slope_stand",    SLOPE_X, 0.0,       (0.0, 0.0, 0.0)),  # on the slope, standing still, facing uphill
 ]
 
 FIELDS = ["condition", "seed", "fell", "cmd_vx", "cmd_vy", "cmd_wz",
@@ -67,15 +69,15 @@ def _rotmat(env):
 
 
 def heading(env):
-    """机身 x 轴在水平面上的朝向（弧度）。正方向 = 逆时针 = 向左转。"""
+    """Heading of the body x axis in the horizontal plane (rad). Positive = counter-clockwise = turning left."""
     R = _rotmat(env)
     return float(np.arctan2(R[3], R[0]))   # R[1,0], R[0,0]
 
 
 def pitch_deg(env):
-    """机身俯仰角（度），相对水平面。正值 = 抬头（前高后低）。"""
+    """Body pitch (deg) relative to the horizontal. Positive = nose up (front higher than rear)."""
     R = _rotmat(env)
-    return float(np.degrees(np.arcsin(np.clip(R[6], -1.0, 1.0))))  # R[2,0]：机身 x 轴的竖直分量
+    return float(np.degrees(np.arcsin(np.clip(R[6], -1.0, 1.0))))  # R[2,0]: vertical component of the body x axis
 
 
 def run_trial(env, predict, x0, yaw0, cmd, steps, settle, seed,
@@ -87,26 +89,26 @@ def run_trial(env, predict, x0, yaw0, cmd, steps, settle, seed,
     env.set_command(lin_vel_x=cmd[0], lin_vel_y=cmd[1], ang_vel_yaw=cmd[2], gait=gait)
     h0 = heading(env)
     p0 = env.data.qpos[:2].copy()
-    # 朝向闭环只用于"不转向、不站立"的指令；目标朝向 = 起始朝向
+    # heading hold applies only to commands with no turning and no standing; target heading = initial heading
     hold = heading_hold and cmd[2] == 0.0 and gait != "stand"
 
     vel, heights, pitches, nerr = [], [], [], []
     fell = False
-    integ = 0.0                                   # 朝向误差的积分（PI 的 I 项）
-    i_lim = 0.5 / ki if ki > 0 else 0.0           # 抗饱和：积分项贡献最多 ±0.5 rad/s
+    integ = 0.0                                   # integral of the heading error (the I term of PI)
+    i_lim = 0.5 / ki if ki > 0 else 0.0           # anti-windup: integral term contributes at most +/-0.5 rad/s
     for i in range(steps):
         if hold:
             err = h0 - heading(env)
-            err = float(np.arctan2(np.sin(err), np.cos(err)))        # 包到 [-π, π]
+            err = float(np.arctan2(np.sin(err), np.cos(err)))        # wrap to [-pi, pi]
             integ = float(np.clip(integ + err * env.dt, -i_lim, i_lim))
             env.command.ang_vel_yaw = float(np.clip(kp * err + ki * integ, -wz_max, wz_max))
-            obs = env._get_obs()                                      # 让观测里的指令立即生效
+            obs = env._get_obs()                                      # make the new command visible in the observation immediately
         obs, _, terminated, truncated, info = env.step(predict(obs))
-        if i >= settle:  # 前 settle 步是起步过渡，不计入
+        if i >= settle:  # the first `settle` steps are the start-up transient and are excluded
             vel.append([info["lin_vel_b"][0], info["lin_vel_b"][1], info["ang_vel_b"][2]])
             heights.append(info["base_height"])
             pitches.append(pitch_deg(env))
-            if "normal_err_deg" in info:          # v4a：估计法向与真值的夹角
+            if "normal_err_deg" in info:          # v4a: angle between estimated and true normal
                 nerr.append(info["normal_err_deg"])
         if terminated:
             fell = True
@@ -115,19 +117,19 @@ def run_trial(env, predict, x0, yaw0, cmd, steps, settle, seed,
             break
 
     row = dict(fell=int(fell), cmd_vx=cmd[0], cmd_vy=cmd[1], cmd_wz=cmd[2])
-    if not vel:  # 起步阶段就摔了
+    if not vel:  # fell during start-up
         row.update({k: float("nan") for k in NAN_KEYS})
         return row
     v = np.array(vel)
-    c = np.array(cmd)  # 朝向闭环时实际 wz 指令在变；rmse_wz 仍相对原指令计算
+    c = np.array(cmd)  # with heading hold the actual wz command varies; rmse_wz is still computed against the original command
     rmse = np.sqrt(np.mean((v - c) ** 2, axis=0))
-    # 航向漂移只对"不转向"的指令有意义；正值 = 向左偏
+    # heading drift is only meaningful for commands without turning; positive = drifted left
     if cmd[2] == 0.0:
         d = heading(env) - h0
         drift = float(np.degrees(np.arctan2(np.sin(d), np.cos(d))))
     else:
         drift = float("nan")
-    # 总位移，投影到起始朝向坐标系：前进为正，向左为正
+    # total displacement in the initial-heading frame: forward positive, left positive
     dp = env.data.qpos[:2] - p0
     cs, sn = np.cos(h0), np.sin(h0)
     row.update(vx=v[:, 0].mean(), vy=v[:, 1].mean(), wz=v[:, 2].mean(),
@@ -142,25 +144,25 @@ def run_trial(env, predict, x0, yaw0, cmd, steps, settle, seed,
 
 
 def main_axis(cmd):
-    return int(np.argmax(np.abs(cmd)))  # 0 = vx, 1 = vy, 2 = wz；全零时为 vx
+    return int(np.argmax(np.abs(cmd)))  # 0 = vx, 1 = vy, 2 = wz; vx when all zero
 
 
 def _ms(a):
-    """返回 (均值, 标准差)，忽略 nan。"""
+    """Return (mean, std), ignoring NaN."""
     a = np.asarray(a, dtype=float)
     a = a[~np.isnan(a)]
     return (float(a.mean()), float(a.std())) if len(a) else (float("nan"), float("nan"))
 
 
 def _col(rs, key):
-    """取一列数值；旧 CSV 没有这一列时返回 nan。"""
+    """Get one numeric column; NaN when an older CSV lacks the column."""
     def val(v):
-        return float("nan") if v is None or v == "" else float(v)   # 注意 0.0 是有效值，不能当成缺失
+        return float("nan") if v is None or v == "" else float(v)   # note: 0.0 is a valid value, not a missing one
     return np.array([val(r.get(key)) for r in rs])
 
 
 def summarize(rows):
-    """按条件汇总，返回 {条件名: 统计量}。"""
+    """Summarize per condition; returns {condition name: statistics}."""
     out = {}
     names = ["vx", "vy", "wz"]
     for name, _, _, cmd in CONDITIONS:
@@ -175,10 +177,10 @@ def summarize(rows):
             fall=float(np.mean([float(r["fell"]) for r in rs])),
             ach=_ms(_col(ok, ax)),
             rmse=_ms(_col(ok, "rmse_" + ax)),
-            drift=_ms(drifts),              # 带符号：看整体往哪边偏（正 = 左）
-            absdrift=_ms(np.abs(drifts)),   # 绝对值：看偏得多厉害
+            drift=_ms(drifts),              # signed: which way it drifts overall (positive = left)
+            absdrift=_ms(np.abs(drifts)),   # absolute: how far it drifts
             pitch=_ms(_col(ok, "pitch_deg")),
-            left=_ms(_col(ok, "disp_left")),  # 向左的位移（米），正 = 左
+            left=_ms(_col(ok, "disp_left")),  # leftward displacement (m), positive = left
         )
     return out
 
@@ -198,9 +200,9 @@ def print_summary(title, summary):
 
 
 def print_normal_error(rows):
-    """v4a：每个条件的地面法向估计误差（度）。只统计 settle 之后的步。"""
-    print("\n地面法向估计误差（估计值与真值的夹角，度）")
-    print("%-15s %10s %10s" % ("condition", "平均", "90%分位"))
+    """v4a: ground-normal estimation error per condition (deg). Only steps after `settle` are counted."""
+    print("\nGround-normal estimation error (angle between estimate and ground truth, deg)")
+    print("%-15s %10s %10s" % ("condition", "mean", "p90"))
     for name, _, _, _ in CONDITIONS:
         rs = [r for r in rows if r["condition"] == name]
         if not rs:
@@ -215,7 +217,7 @@ def compare(paths):
     for p in paths:
         with open(p) as f:
             tables.append((os.path.basename(p), summarize(list(csv.DictReader(f)))))
-    print("\n实际速度±标准差 / RMSE / 摔倒率 / 航向漂移（带符号，度，正=左）/ 左移（米）")
+    print("\nactual speed ± std / RMSE / fall rate / heading drift (signed, deg, +=left) / leftward displacement (m)")
     header = "%-15s %5s" % ("condition", "cmd")
     for tag, _ in tables:
         header += " | %-40s" % tag[:40]
@@ -242,19 +244,21 @@ def main():
     p.add_argument("--xml", default="assets/unitree_go2/scene_slope.xml")
     p.add_argument("--tag", default="model")
     p.add_argument("--seeds", type=int, default=5)
-    p.add_argument("--steps", type=int, default=400)    # 400 步 = 8 秒
-    p.add_argument("--settle", type=int, default=50)    # 前 1 秒不计入
+    p.add_argument("--steps", type=int, default=400)    # 400 steps = 8 s
+    p.add_argument("--settle", type=int, default=50)    # the first 1 s is excluded
     p.add_argument("--outdir", default="experiments")
     p.add_argument("--heading-hold", action="store_true",
-                   help="不转向的指令使用朝向闭环：wz = kp × 误差 + ki × 误差积分（限幅）")
+                   help="Heading hold for commands without turning: wz = kp * error + ki * integral of error (clipped)")
     p.add_argument("--heading-kp", type=float, default=1.0)
     p.add_argument("--heading-max", type=float, default=1.0)
     p.add_argument("--heading-ki", type=float, default=0.0,
-                   help="朝向闭环的积分增益；0 表示纯 P 控制")
+                   help="Integral gain of the heading controller; 0 means pure P control")
     p.add_argument("--terrain-est", action="store_true",
-                   help="v4a：观测里的地面法向用估计值（脚的位置拟合平面），而不是仿真真值")
+                   help="v4a: use the estimated ground normal (plane fitted to the feet) in the observation instead of simulator ground truth")
+    p.add_argument("--terrain-blind", action="store_true",
+                   help="Diagnostic: the ground normal in the observation is always 'flat', to see how much the policy relies on these 3 dims")
     p.add_argument("--est-tau", type=float, default=0.3,
-                   help="估计器的遗忘时间常数（秒）")
+                   help="Estimator forgetting time constant (s)")
     p.add_argument("--compare", nargs="+")
     args = p.parse_args()
 
@@ -262,29 +266,33 @@ def main():
         compare(args.compare)
         return
     if not args.model or not args.vec_normalize:
-        p.error("需要 --model 和 --vec-normalize")
+        p.error("--model and --vec-normalize are required")
     if not os.path.exists(args.vec_normalize):
-        p.error("找不到归一化统计量文件：%s" % args.vec_normalize)
+        p.error("Normalization statistics file not found: %s" % args.vec_normalize)
 
     predict = load_policy(args.model, args.vec_normalize)
     from stable_baselines3 import PPO
     obs_dim = PPO.load(args.model, device="cpu").observation_space.shape[0]
-    print("模型观测维度：%d（%s地面法向）" % (obs_dim, "含" if obs_dim == 53 else "不含"))
+    print("Model observation dim: %d (%s ground normal)" % (obs_dim, "with" if obs_dim == 53 else "without"))
     if args.heading_hold:
-        print("朝向闭环：开启（kp=%.2f，ki=%.2f，|wz| ≤ %.2f）"
+        print("Heading hold: on (kp=%.2f, ki=%.2f, |wz| <= %.2f)"
               % (args.heading_kp, args.heading_ki, args.heading_max))
 
-    if args.terrain_est and obs_dim != 53:
-        p.error("--terrain-est 只适用于 53 维观测的模型")
+    if (args.terrain_est or args.terrain_blind) and obs_dim != 53:
+        p.error("--terrain-est / --terrain-blind only apply to models with a 53-D observation")
+    if args.terrain_est and args.terrain_blind:
+        p.error("--terrain-est and --terrain-blind are mutually exclusive")
+    source = "estimated" if args.terrain_est else ("flat" if args.terrain_blind else "true")
     if obs_dim == 53:
-        print("地面法向：%s（估计器 tau = %.2f s）"
-              % ("估计值（v4a）" if args.terrain_est else "仿真真值（v3）", args.est_tau))
+        print("Ground normal: %s (estimator tau = %.2f s)"
+              % ({"estimated": "estimated", "flat": "always flat (diagnostic)", "true": "simulator ground truth"}[source],
+                 args.est_tau))
     env = Go2Env(xml_path=args.xml, randomize_dynamics=False, push_enabled=False,
                  terrain_obs=(obs_dim == 53),
-                 terrain_obs_source=("estimated" if args.terrain_est else "true"),
-                 estimate_terrain=(obs_dim == 53),   # 53 维模型总是运行估计器，报告估计误差
+                 terrain_obs_source=source,
+                 estimate_terrain=(obs_dim == 53),   # 53-D models always run the estimator and report its error
                  estimator_tau=args.est_tau,
-                 command_resample_interval_s=0.0,   # 指令由评估脚本控制，不自动重采样
+                 command_resample_interval_s=0.0,   # the evaluation script owns the command; no automatic resampling
                  max_episode_steps=args.steps + 10)
 
     rows = []
@@ -303,11 +311,11 @@ def main():
         w.writeheader()
         w.writerows(rows)
 
-    print_summary("[%s]  %d seeds × %d 秒" % (args.tag, args.seeds, args.steps // 50),
+    print_summary("[%s]  %d seeds × %d s" % (args.tag, args.seeds, args.steps // 50),
                   summarize(rows))
     if obs_dim == 53:
         print_normal_error(rows)
-    print("\n已保存：%s" % path)
+    print("\nSaved: %s" % path)
 
 
 if __name__ == "__main__":

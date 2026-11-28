@@ -25,16 +25,16 @@ def main():
     env = Go2Env(xml_path=XML, push_enabled=False)
     t = env.terrain
     x0 = 2.0  # boundary line position, must match the XML
-    print("坡角 =%.2f°" % np.degrees(t.slope_angle))
+    print("slope angle = %.2f°" % np.degrees(t.slope_angle))
 
-    print("\n[1] 地面高度函数")
+    print("\n[1] Ground height function")
     for x in [-2.0, 0.0, 1.99, 2.0, 2.5, 5.0, 10.0]:
         expect = max(0.0, (x - x0) * np.tan(t.slope_angle))
         got = t.height(x, 0.0)
-        flag = "OK" if abs(got - expect) < 1e-3 else "!!! 不对"
-        print("  x=%6.2f  地面高度%.4f  期望%.4f%s" % (x, got, expect, flag))
+        flag = "OK" if abs(got - expect) < 1e-3 else "!!! WRONG"
+        print("  x=%6.2f  ground height %.4f  expected %.4f  %s" % (x, got, expect, flag))
 
-    print("\n[2] 不同出生位置，零动作站 2 秒")
+    print("\n[2] Different spawn positions, stand for 2 s with zero action")
     for sx in [-2.0, 1.5, 2.0, 2.3, 3.0, 5.0]:
         env.spawn_x_range = (sx, sx)
         env.spawn_y_range = (0.0, 0.0)
@@ -48,9 +48,9 @@ def main():
                 fell = True
                 break
         contacts, _, _ = env._contact_state()
-        print("  出生 x=%4.1f | 出生时机身离地%.3f，四脚离地%s | 2 秒后机身离地%.3f，着地%d/4 |%s"
+        print("  spawn x=%4.1f | at spawn: base height %.3f, feet clearance %s | after 2 s: base height %.3f, feet in contact %d/4 | %s"
               % (sx, h0, np.round(feet0, 3), env._base_height(), int(contacts.sum()),
-                 "摔倒!" if fell else "站住"))
+                 "FELL!" if fell else "standing"))
 
     if args.view:
         import mujoco.viewer
