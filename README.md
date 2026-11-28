@@ -1,6 +1,6 @@
 # Go2 Slope Locomotion: Privileged Terrain Information and Its Geometric Replacement
 
-A Unitree Go2 policy (MuJoCo + PPO) that tracks velocity commands (forward `vx`, lateral `vy`, yaw rate `ωz`) on terrain made of flat ground joined to a ramp of random slope. Policies are trained on slopes of 0°–20° and tested at 25°, which is outside the training range. The final system is a policy trained with the ground-truth terrain normal in its observation. At deployment, that normal is replaced by a geometric estimate, and a PI heading controller keeps the robot on course. At deployment the robot needs only joint angles, foot contacts and IMU orientation.
+A Unitree Go2 policy (MuJoCo + PPO) that tracks velocity commands (forward `vx`, lateral `vy`, yaw rate `ωz`) on terrain made of flat ground joined to a ramp of random slope. Policies are trained on slopes of 0°–20° and tested at 25°, which is outside the training range. The final system is a policy trained with the ground-truth terrain normal in its observation. At deployment the terrain normal comes from a geometric estimator that uses only joint angles, foot contacts and IMU orientation.
 
 ![Final system on a 20° slope](docs/media/demo.gif)
 
@@ -27,6 +27,16 @@ A Unitree Go2 policy (MuJoCo + PPO) that tracks velocity commands (forward `vx`,
 Every model has a matching `*_vecnormalize.pkl`. All versions share the same rewards, PPO hyperparameters and training length (18 M steps). v2 already randomizes the slope angle for each episode. v3 adds the 3-D body-frame terrain normal to the observation.
 
 The final model (`models/slope_v3_final.zip`, used by both v3 and v4a) is included in the repository, so evaluation and playback run out of the box. Models for v2 and v4b are not included; train them with the commands in Usage.
+
+## Setup
+
+- **Terrain:** flat ground for x < 2 m and a ramp for x > 2 m; the ramp angle is drawn uniformly from 0°–20° every episode. Spawn position (x ∈ [−3, 6] m, y ∈ [−1, 1] m) and heading are random.
+- **Observation (53-D):** projected gravity, base angular and linear velocity, joint positions and velocities, previous action, velocity command, gait clock, and the 3-D terrain normal in the body frame (v2 has no terrain normal: 50-D).
+- **Action (12-D):** joint position offsets from the nominal pose (±0.40 rad), tracked by a PD controller (kp = 55, kd = 1.4). Control runs at 50 Hz, physics at 500 Hz.
+- **Reward:** exponential-kernel tracking of the commanded (vx, vy, ωz), a gait-phase term for a trot schedule, foot air time and an alive bonus, and penalties on foot clearance error, orientation, base height, vertical and roll/pitch velocity, torque, action rate, joint acceleration, joint limits, collisions, foot slip and motion while standing (17 terms, unchanged from the original project).
+- **Commands:** resampled every 5 s, 10% of them zero (stand); a curriculum widens the ranges up to vx ∈ [−0.70, 0.85] m/s, |vy| ≤ 0.4 m/s, |ωz| ≤ 1.5 rad/s.
+- **Domain randomization:** friction ×[0.5, 1.4], payload −1 to +2 kg, PD gains ×[0.8, 1.2], random pushes up to 40 N.
+- **Training:** Stable-Baselines3 PPO, 16 parallel environments, 18 M steps (about 1.7 h on CPU), episodes of 20 s that end on a fall.
 
 ## 1. Main Results
 
@@ -62,6 +72,7 @@ $$M \leftarrow e^{-\Delta t/\tau} M + \sum_{(i,j)\ \text{in stance}} v_{ij} v_{i
 - The normal is the direction most perpendicular to all segments, which is the eigenvector of the smallest eigenvalue of $M$:
 
 $$n^W = \arg\min_{\|n\|=1} n^\top M n, \quad n_z > 0, \qquad n^B = R^\top n^W$$
+
 In a trot only one diagonal pair is in stance at a time, and a single segment cannot define a plane; the two diagonals alternate, so accumulating segments over time determines the plane within about 0.25 s. Code: [`envs/terrain_estimator.py`](envs/terrain_estimator.py).
 
 **Accuracy.** Each value is the angle between the estimated and the true terrain normal, in degrees, given as *mean / p90* (90% of control steps have an error below the p90 value). *Open loop*: the policy acts on the true normal and the estimator only runs alongside, so this measures the estimator alone. *Closed loop*: the policy acts on the estimate (v4a), as in deployment.
@@ -87,7 +98,7 @@ $$e = \mathrm{wrap}(\psi_{\text{target}} - \psi), \qquad \omega_z^{\text{cmd}} =
 
 The gains are $k_p = 2$ and $k_i = 2$, with $\omega_{\max} = 1$ rad/s. The integral contribution is limited to $|k_i \int e \mathrm{d}t| \le 0.5$ rad/s. The controller is active only when no yaw rate is commanded and the robot is not standing.
 
-Results for the v3 policy with the ground-truth normal on 25°. With the estimated normal (v4a), PI gives the same result (25° uphill drift −0.1°).
+Results on 25° (v3 policy, ground-truth normal; with the estimated normal the PI result is the same, −0.1° uphill drift):
 
 | | No hold | P (kp = 2) | PI (kp = 2, ki = 2) |
 |---|---|---|---|
@@ -143,6 +154,7 @@ The v3 "estimated" column is v4a. With the normal blinded, all three policies fa
 - **Standing drift:** under a zero command the robot slowly yaws in place. The original flat-ground policy does this too.
 - **Planar terrain only:** the estimator assumes locally planar ground. It does not handle stairs or rubble.
 - **25° is out of range:** uphill speed there is about half the command.
+- **Base linear velocity:** as in the original project, the policy observes the base linear velocity directly from the simulator; on hardware it would come from a state estimator (IMU + leg odometry).
 
 ## 7. Repository Layout
 
@@ -179,7 +191,7 @@ go2-slope/
 Tested on Ubuntu 22.04 (WSL2) with Python 3.10.12. No GPU is required: MuJoCo simulation runs on the CPU.
 
 ```bash
-git clone <repo-url> && cd go2-slope
+git clone https://github.com/chengz-rob/go2-slope.git && cd go2-slope
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
