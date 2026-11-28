@@ -80,8 +80,6 @@ On scenes with a ramp, by ramp angle:
 
 On flat ground and on the slope the error stays below 0.5°. It grows only while crossing the boundary: for a moment the front and hind feet stand on two different planes, so the fitted normal is a blend of both, and the 0.3 s memory keeps old foot segments for a short while. This error is brief, so the mean rises only slightly while the p90 rises more. Even so, closed-loop performance matches the ground-truth policy (25° uphill: 0.26 vs 0.27 m/s).
 
-On planar ground the error is below 0.5°. It is larger at the boundary, because the two diagonal pairs stand on different planes and the estimator lags by about $\tau$ = 0.3 s. In closed loop, v4a performs almost the same as v3: 25° uphill 0.26 vs 0.27 m/s, and 25° flat→slope 0.37 vs 0.38 m/s.
-
 ## 4. PI Heading Hold (Deployment Layer)
 
 Under a zero yaw-rate command, the policy has a small constant yaw bias. Steep slopes amplify this bias. Absolute heading is not in the observation, so the policy cannot correct accumulated drift. A P controller on heading leaves a steady-state error, and an integral term removes it.
