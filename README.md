@@ -30,7 +30,7 @@ The final model (`models/slope_v3_final.zip`, used by both v3 and v4a) is includ
 
 ## 1. Main Results
 
-v4a matches the privileged policy v3 within 0.01 m/s on every slope in this table, and neither falls. v4b is close to both at 20° but falls far behind at 25°.
+v4a matches the privileged policy v3 within 0.01 m/s on every slope in this table, and neither falls even at 25°. v4b is close to both at 20° but falls far behind at 25°.
 
 | Policy | Normal (train) | Normal (deploy) | 20° uphill | 25° uphill | 20° flat→slope | 25° falls |
 |---|---|---|---|---|---|---|
@@ -39,7 +39,7 @@ v4a matches the privileged policy v3 within 0.01 m/s on every slope in this tabl
 | **v4a** | ground truth | estimated | **0.44** | **0.26** | **0.45** | **0%** |
 | v4b (seed0 / seed1) | estimated | estimated | 0.39 / 0.43 | 0.06 / 0.11 | 0.42 / 0.44 | 0% / across-slope 40%, lateral 20% |
 
-Speeds are in m/s along the commanded axis, for a 0.5 m/s command. Each cell averages 5 seeds × 8 s, with the first 1 s excluded. All policies run with the PI heading controller (Section 4). 25° is outside the training range. The "25° falls" column covers all 8 conditions on or crossing the slope. A v3 policy retrained with a second seed gives consistent uphill results (25°: 0.27 vs 0.29).
+Speeds are in m/s along the commanded axis, for a 0.5 m/s command. Each cell averages 5 seeds × 8 s, with the first 1 s excluded. All policies run with the PI heading controller (Section 4). 25° is outside the training range. No policy falls in any condition at 10° or 20°; falls occur only at 25°, and the "25° falls" column covers all 8 conditions on or crossing the slope. A v3 policy retrained with a second seed gives consistent uphill results (25°: 0.27 vs 0.29).
 
 ## 2. Uphill Speed vs. Slope
 
@@ -54,7 +54,7 @@ The estimate is accurate to within 0.5° on planar ground. It degrades only at t
 **Method.** The estimator uses only joint angles $q$ (encoders), foot contacts $c$ (foot force sensors) and base orientation $R$ (IMU).
 
 - Forward kinematics gives each foot's position in the body frame: $p_i^B = \mathrm{FK}_i(q)$.
-- The segment between two feet in stance lies in the ground plane. Rotate it into world orientation; no position is needed: $v_{ij} = R\,(p_i^B - p_j^B)$.
+- The segment between two feet in stance lies in the ground plane. Rotate it into world orientation; no position is needed: $v_{ij} = R(p_i^B - p_j^B)$.
 - Accumulate these segments with exponential forgetting, $\tau = 0.3$ s:
 
 $$M \leftarrow e^{-\Delta t/\tau} M + \sum_{(i,j)\ \text{in stance}} v_{ij} v_{ij}^\top$$
@@ -62,8 +62,7 @@ $$M \leftarrow e^{-\Delta t/\tau} M + \sum_{(i,j)\ \text{in stance}} v_{ij} v_{i
 - The normal is the direction most perpendicular to all segments, which is the eigenvector of the smallest eigenvalue of $M$:
 
 $$n^W = \arg\min_{\|n\|=1} n^\top M n, \quad n_z > 0, \qquad n^B = R^\top n^W$$
-
-In a trot only one diagonal pair is in stance at a time, and a single segment cannot define a plane. The two diagonals alternate, so the plane is determined within about 0.25 s. When the second-largest eigenvalue is too small ($\lambda_2 < 0.05\,\lambda_3$), the previous estimate is kept. The initial estimate assumes flat ground. The method assumes the ground is locally planar. Code: [`envs/terrain_estimator.py`](envs/terrain_estimator.py).
+In a trot only one diagonal pair is in stance at a time, and a single segment cannot define a plane; the two diagonals alternate, so accumulating segments over time determines the plane within about 0.25 s. Code: [`envs/terrain_estimator.py`](envs/terrain_estimator.py).
 
 **Accuracy.** Each value is the angle between the estimated and the true terrain normal, in degrees, given as *mean / p90* (90% of control steps have an error below the p90 value). *Open loop*: the policy acts on the true normal and the estimator only runs alongside, so this measures the estimator alone. *Closed loop*: the policy acts on the estimate (v4a), as in deployment.
 
@@ -84,9 +83,9 @@ On flat ground and on the slope the error stays below 0.5°. It grows only while
 
 Under a zero yaw-rate command, the policy has a small constant yaw bias. Steep slopes amplify this bias. Absolute heading is not in the observation, so the policy cannot correct accumulated drift. A P controller on heading leaves a steady-state error, and an integral term removes it.
 
-$$e = \mathrm{wrap}(\psi_{\text{target}} - \psi), \qquad \omega_z^{\text{cmd}} = \mathrm{clip}\Big(k_p e + k_i \int e\,dt,\ \pm\omega_{\max}\Big)$$
+$$e = \mathrm{wrap}(\psi_{\text{target}} - \psi), \qquad \omega_z^{\text{cmd}} = \mathrm{clip}\Big(k_p e + k_i \int e \mathrm{d}t,\ \pm\omega_{\max}\Big)$$
 
-The gains are $k_p = 2$ and $k_i = 2$, with $\omega_{\max} = 1$ rad/s. The integral contribution is limited to $|k_i \int e\,dt| \le 0.5$ rad/s. The controller is active only when no yaw rate is commanded and the robot is not standing.
+The gains are $k_p = 2$ and $k_i = 2$, with $\omega_{\max} = 1$ rad/s. The integral contribution is limited to $|k_i \int e \mathrm{d}t| \le 0.5$ rad/s. The controller is active only when no yaw rate is commanded and the robot is not standing.
 
 Results for the v3 policy with the ground-truth normal on 25°. With the estimated normal (v4a), PI gives the same result (25° uphill drift −0.1°).
 
@@ -137,7 +136,6 @@ The v3 "estimated" column is v4a. With the normal blinded, all three policies fa
 - **Observation:** the regressed policies stand higher and pitch closer to the slope surface. Whether this posture causes the slowdown has not been tested.
 - **Possible fix (untested):** let the estimator converge after spawning before the policy takes control.
 
-A side finding: a wrong normal is worse than none. With its normal blinded, v3 moves backwards at −0.26 m/s on a 20° climb, while v2, which never had a normal, reaches 0.21 m/s.
 
 ## 6. Limitations
 
