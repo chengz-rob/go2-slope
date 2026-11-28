@@ -65,16 +65,20 @@ $$n^W = \arg\min_{\|n\|=1} n^\top M n, \quad n_z > 0, \qquad n^B = R^\top n^W$$
 
 In a trot only one diagonal pair is in stance at a time, and a single segment cannot define a plane. The two diagonals alternate, so the plane is determined within about 0.25 s. When the second-largest eigenvalue is too small ($\lambda_2 < 0.05\,\lambda_3$), the previous estimate is kept. The initial estimate assumes flat ground. The method assumes the ground is locally planar. Code: [`envs/terrain_estimator.py`](envs/terrain_estimator.py).
 
-**Accuracy.** Each cell gives the mean / p90 angle between the estimated and true normal, in degrees, averaged over the conditions in each group. In the open-loop runs, v3 walks on the true normal while the estimator runs alongside. In the closed-loop runs, v4a actually acts on the estimate.
+**Accuracy.** Each value is the angle between the estimated and the true terrain normal, in degrees, given as *mean / p90* (90% of control steps have an error below the p90 value). *Open loop*: the policy acts on the true normal and the estimator only runs alongside, so this measures the estimator alone. *Closed loop*: the policy acts on the estimate (v4a), as in deployment.
 
-| Terrain | Setting | 10° | 20° | 25° |
+On **flat ground** the error is 0.1 / 0.2 in both settings.
+
+On scenes with a ramp, by ramp angle:
+
+| Where the robot walks | Setting | 10° ramp | 20° ramp | 25° ramp |
 |---|---|---|---|---|
-| Flat | open loop | 0.1 / 0.2 | 0.1 / 0.2 | 0.1 / 0.2 |
-| Flat | closed loop (v4a) | 0.1 / 0.2 | 0.1 / 0.2 | 0.1 / 0.2 |
-| Slope | open loop | 0.2 / 0.2 | 0.3 / 0.5 | 0.4 / 0.5 |
-| Slope | closed loop (v4a) | 0.2 / 0.2 | 0.3 / 0.4 | 0.4 / 0.5 |
-| Flat↔slope boundary | open loop | 0.7 / 1.9 | 1.5 / 3.8 | 1.8 / 5.4 |
-| Flat↔slope boundary | closed loop (v4a) | 0.8 / 2.1 | 1.6 / 5.4 | 2.1 / 8.1 |
+| On the slope | open loop | 0.2 / 0.2 | 0.3 / 0.5 | 0.4 / 0.5 |
+| On the slope | closed loop | 0.2 / 0.2 | 0.3 / 0.4 | 0.4 / 0.5 |
+| Crossing flat ↔ slope | open loop | 0.7 / 1.9 | 1.5 / 3.8 | 1.8 / 5.4 |
+| Crossing flat ↔ slope | closed loop | 0.8 / 2.1 | 1.6 / 5.4 | 2.1 / 8.1 |
+
+On flat ground and on the slope the error stays below 0.5°. It grows only while crossing the boundary: for a moment the front and hind feet stand on two different planes, so the fitted normal is a blend of both, and the 0.3 s memory keeps old foot segments for a short while. This error is brief, so the mean rises only slightly while the p90 rises more. Even so, closed-loop performance matches the ground-truth policy (25° uphill: 0.26 vs 0.27 m/s).
 
 On planar ground the error is below 0.5°. It is larger at the boundary, because the two diagonal pairs stand on different planes and the estimator lags by about $\tau$ = 0.3 s. In closed loop, v4a performs almost the same as v3: 25° uphill 0.26 vs 0.27 m/s, and 25° flat→slope 0.37 vs 0.38 m/s.
 
